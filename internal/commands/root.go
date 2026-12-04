@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -74,7 +75,13 @@ var rootCmd = &cobra.Command{
 
 func SetVersion(v string) { rootCmd.Version = v }
 
-func Execute() error { return rootCmd.Execute() }
+func Execute() error {
+	err := rootCmd.Execute()
+	if errors.Is(err, client.ErrDryRun) {
+		return nil // --dry-run suppressed a write; the preview was printed
+	}
+	return err
+}
 
 func init() {
 	rootCmd.PersistentFlags().StringVar(&urlFlag, "url", "", "Metabase URL (overrides METABASE_URL env / config)")
@@ -131,6 +138,7 @@ func getClient() (*client.Client, *config.Credentials, error) {
 	if timingFlag {
 		c.SetTiming(true)
 	}
+	c.SetDryRun(dryRunFlag)
 	return c, creds, nil
 }
 

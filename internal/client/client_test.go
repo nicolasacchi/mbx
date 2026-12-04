@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,12 +17,12 @@ func TestShouldRetryStatus(t *testing.T) {
 	retry := []int{429, 500, 502, 503, 599}
 	noRetry := []int{200, 201, 400, 401, 404, 600}
 	for _, c := range retry {
-		if !shouldRetryStatus(c) {
+		if !shouldRetryStatus("GET", false, c) {
 			t.Errorf("status %d should be retryable", c)
 		}
 	}
 	for _, c := range noRetry {
-		if shouldRetryStatus(c) {
+		if shouldRetryStatus("GET", false, c) {
 			t.Errorf("status %d should not be retryable", c)
 		}
 	}
@@ -301,5 +302,179 @@ func TestClient_PostStream_TruncatedErrorBodyClassifiesAsNetwork(t *testing.T) {
 	}
 	if apiErr.Kind() != "network" {
 		t.Errorf("Kind() = %q, want network", apiErr.Kind())
+	}
+}
+
+// --- retry rule: transport errors/5xx only for idempotent methods and
+// read-only POSTs; 429 for any method; never after the client's own timeout.
+
+func TestShouldRetryStatus_ByMethod(t *testing.T) {
+	cases := []struct {
+		method   string
+		readOnly bool
+		code     int
+		want     bool
+	}{
+		{"POST", false, 429, true},
+		{"POST", false, 502, false},
+		{"POST", false, 503, false},
+		{"POST", true, 503, true},
+		{"PUT", false, 503, true},
+		{"GET", false, 500, true},
+		{"GET", false, 404, false},
+	}
+	for _, tc := range cases {
+		if got := shouldRetryStatus(tc.method, tc.readOnly, tc.code); got != tc.want {
+			t.Errorf("%s ro=%v %d: got %v want %v", tc.method, tc.readOnly, tc.code, got, tc.want)
+		}
+	}
+}
+
+func TestParseRetryAfter_Capped(t *testing.T) {
+	if got := parseRetryAfter("3600"); got != MaxRetryAfter {
+		t.Errorf("Retry-After must be capped at %v, got %v", MaxRetryAfter, got)
+	}
+}
+
+func TestClient_WritePost5xxNotRetried(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+	defer SetRetryTuningForTests(3, time.Millisecond)()
+	c := New(srv.URL, "k", "w", false, 5*time.Second)
+	if _, err := c.PostWrite(context.Background(), "/api/card", map[string]any{}); err == nil {
+		t.Fatal("want error")
+	}
+	if hits != 1 {
+		t.Errorf("write POST 502 must not be retried: %d hits", hits)
+	}
+}
+
+func TestClient_ReadOnlyPost5xxRetried(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	defer SetRetryTuningForTests(3, time.Millisecond)()
+	c := New(srv.URL, "k", "", false, 5*time.Second)
+	if _, err := c.PostQuery(context.Background(), "/api/dataset", map[string]any{}); err != nil {
+		t.Fatalf("PostQuery: %v", err)
+	}
+	if hits != 3 {
+		t.Errorf("hits = %d, want 3", hits)
+	}
+}
+
+func TestClient_Write429Retried(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	defer SetRetryTuningForTests(3, time.Millisecond)()
+	c := New(srv.URL, "k", "w", false, 5*time.Second)
+	if _, err := c.PostWrite(context.Background(), "/api/card", map[string]any{}); err != nil {
+		t.Fatalf("PostWrite: %v", err)
+	}
+	if hits != 2 {
+		t.Errorf("hits = %d, want 2", hits)
+	}
+}
+
+// A query that hits the http.Client timeout must NOT be re-submitted.
+func TestClient_ClientTimeoutNotRetried(t *testing.T) {
+	var hits int32
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		<-block
+	}))
+	defer func() { close(block); srv.Close() }()
+	defer SetRetryTuningForTests(3, time.Millisecond)()
+	c := New(srv.URL, "k", "", false, 50*time.Millisecond)
+	_, err := c.PostQuery(context.Background(), "/api/dataset", map[string]any{})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Kind() != "timeout" {
+		t.Fatalf("want timeout APIError, got %T %v", err, err)
+	}
+	if n := atomic.LoadInt32(&hits); n != 1 {
+		t.Errorf("timed-out query was re-submitted: %d requests", n)
+	}
+}
+
+// A write POST hitting connection-reset after send must not be retried;
+// a GET is.
+func TestClient_TransportErrorRetryByMethod(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		hj, _ := w.(http.Hijacker)
+		conn, _, _ := hj.Hijack()
+		conn.Close() // reset before any response
+	}))
+	defer srv.Close()
+	defer SetRetryTuningForTests(2, time.Millisecond)()
+	c := New(srv.URL, "k", "w", false, 5*time.Second)
+
+	_, _ = c.PostWrite(context.Background(), "/api/card", map[string]any{})
+	if n := atomic.LoadInt32(&hits); n != 1 {
+		t.Errorf("write POST retried after transport error: %d", n)
+	}
+	atomic.StoreInt32(&hits, 0)
+	_, _ = c.Get(context.Background(), "/api/card/1", nil)
+	if n := atomic.LoadInt32(&hits); n != 3 {
+		t.Errorf("GET should retry to 1+2 attempts, got %d", n)
+	}
+	atomic.StoreInt32(&hits, 0)
+	_, _ = c.PostQuery(context.Background(), "/api/dataset", map[string]any{})
+	if n := atomic.LoadInt32(&hits); n != 3 {
+		t.Errorf("read-only POST should retry, got %d", n)
+	}
+}
+
+func TestClient_DryRunChokepoint(t *testing.T) {
+	var methods []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Method+" "+r.URL.Path)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "k", "w", false, 5*time.Second)
+	c.SetDryRun(true)
+	ctx := context.Background()
+	for name, call := range map[string]func() error{
+		"Post":      func() error { _, e := c.Post(ctx, "/api/x", map[string]any{}); return e },
+		"PostWrite": func() error { _, e := c.PostWrite(ctx, "/api/x", map[string]any{}); return e },
+		"PutWrite":  func() error { _, e := c.PutWrite(ctx, "/api/x", map[string]any{}); return e },
+	} {
+		if err := call(); !errors.Is(err, ErrDryRun) {
+			t.Errorf("%s under dry-run: want ErrDryRun, got %v", name, err)
+		}
+	}
+	if len(methods) != 0 {
+		t.Fatalf("dry-run sent requests: %v", methods)
+	}
+	if _, err := c.Get(ctx, "/api/x", nil); err != nil {
+		t.Errorf("Get must work under dry-run: %v", err)
+	}
+	if _, err := c.PostQuery(ctx, "/api/dataset", map[string]any{}); err != nil {
+		t.Errorf("PostQuery must work under dry-run: %v", err)
+	}
+	if len(methods) != 2 {
+		t.Errorf("reads should reach server: %v", methods)
 	}
 }
