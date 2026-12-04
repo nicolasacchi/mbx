@@ -414,7 +414,12 @@ func shouldRetryStatus(method string, readOnlyPost bool, code int) bool {
 	if code == 429 {
 		return true
 	}
-	return code >= 500 && code < 600 && (idempotent(method) || readOnlyPost)
+	if idempotent(method) {
+		return code >= 500 && code < 600
+	}
+	// Read-only POST (query): only 503; a 500/502/504 can mean the gateway
+	// gave up on a slow query, and re-submitting hammers the replica.
+	return readOnlyPost && code == 503
 }
 
 // canRetryTransport: never after the client's own timeout/deadline or a

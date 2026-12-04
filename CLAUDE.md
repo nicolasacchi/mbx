@@ -29,7 +29,7 @@ Go CLI for Metabase. Single binary, JSON output, X-API-Key auth. **37 leaf comma
 
 ## Retry and dry-run rules (client layer)
 
-- Retries (`internal/client`): transport errors and 5xx are retried only for idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS) and read-only POSTs (`PostQuery`: `/api/dataset`, card query). Writes (`Post`, `PostWrite`) are never retried on 5xx or transport errors. 429 is retried for any method; `Retry-After` is capped at 60s. A client timeout / context deadline is never retried (a slow `mbx query` is not re-submitted).
+- Retries (`internal/client`): transport errors are retried only for idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS) and read-only POSTs (`PostQuery`: `/api/dataset`, card query); 5xx is retried for idempotent methods, while read-only POSTs are retried only on 503 (never 500/502/504). Writes (`Post`, `PostWrite`) are never retried on 5xx or transport errors. 429 is retried for any method; `Retry-After` is capped at 60s. A client timeout / context deadline is never retried (a slow `mbx query` is not re-submitted).
 - `--dry-run` is also enforced in the client: any non-read-only request returns `client.ErrDryRun` after printing method/path/body, and `Execute()` maps that to exit 0. Use `PostQuery` for read-only POSTs. `TestDryRun_WholeTreeSendsNoWrites` walks the whole command tree.
 
 ## Authentication

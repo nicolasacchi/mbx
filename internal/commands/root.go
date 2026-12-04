@@ -61,6 +61,9 @@ var rootCmd = &cobra.Command{
 			}
 		}
 		// Async best-effort prewarm. Don't block the actual command.
+		if disablePrewarm {
+			return
+		}
 		go func() {
 			c, _, err := getClient()
 			if err != nil {
@@ -72,6 +75,10 @@ var rootCmd = &cobra.Command{
 		}()
 	},
 }
+
+// disablePrewarm is a test hook: the prewarm goroutine reads flag globals
+// that tests re-parse between Execute() calls.
+var disablePrewarm bool
 
 func SetVersion(v string) { rootCmd.Version = v }
 
