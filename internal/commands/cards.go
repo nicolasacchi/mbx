@@ -129,7 +129,7 @@ to inspect available parameters (under .parameters[]).`,
 		if err != nil {
 			return err
 		}
-		resp, err := c.Post(ctxBg(), fmt.Sprintf("/api/card/%d/query", id), body)
+		resp, err := c.PostQuery(ctxBg(), fmt.Sprintf("/api/card/%d/query", id), body)
 		if err != nil {
 			// W8: on failure, probe the card's own database — a dead
 			// database and a broken card/SQL are otherwise indistinguishable.

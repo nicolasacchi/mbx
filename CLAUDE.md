@@ -27,6 +27,11 @@ Go CLI for Metabase. Single binary, JSON output, X-API-Key auth. **37 leaf comma
 | `mbx cards metadata <id\|alias>` (v0.4 Wave 5) | One-call "explain this card": `GET /api/card/:id/query_metadata` (fields + database + table metadata together), falling back to a plain `GET /api/card/:id` if that 404s (same shape as `tables get`'s `query_metadata`-then-plain fallback). Alias-aware via the same `resolveCardID` plumbing as `cards get`/`execute`. No confirm gate (read-only). |
 | Input hardening (v0.4 Wave 5, SEC-001/2/3) | Every positional id on a read command that splices it into a URL path or query param (`databases get`, `tables get`, `collections items`, `dashboards get`/`cards`/`related`/`revisions`/`add-card`/`subscriptions`) is validated as a bare non-negative integer BEFORE any request is sent — reject, not sanitize; a path-traversal- or SQL-shaped id (`"1/../2"`, `"1 OR 1=1"`) fails with `kind: "validation"`, exit 3, zero network calls. The `https://`-or-`localhost` URL-scheme guard (`config add`, Wave 2) now also runs inside `LoadCredentials` itself, so a hand-edited `config.toml` or a stray `METABASE_URL=http://...` env var fails the same way instead of sailing through unchecked. `schema`'s table-name splice and `activity`'s `--since` interval splice were converted from denylist character-stripping to reject-not-strip allowlist regexes — stripping can silently change a query's meaning; rejecting surfaces the mistake. |
 
+## Retry and dry-run rules (client layer)
+
+- Retries (`internal/client`): transport errors are retried only for idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS) and read-only POSTs (`PostQuery`: `/api/dataset`, card query); 5xx is retried for idempotent methods, while read-only POSTs are retried only on 503 (never 500/502/504). Writes (`Post`, `PostWrite`) are never retried on 5xx or transport errors. 429 is retried for any method; `Retry-After` is capped at 60s. A client timeout / context deadline is never retried (a slow `mbx query` is not re-submitted).
+- `--dry-run` is also enforced in the client: any non-read-only request returns `client.ErrDryRun` after printing method/path/body, and `Execute()` maps that to exit 0. Use `PostQuery` for read-only POSTs. `TestDryRun_WholeTreeSendsNoWrites` walks the whole command tree.
+
 ## Authentication
 
 Resolution order (first non-empty wins, per field):
