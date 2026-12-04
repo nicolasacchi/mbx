@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -60,6 +61,9 @@ var rootCmd = &cobra.Command{
 			}
 		}
 		// Async best-effort prewarm. Don't block the actual command.
+		if disablePrewarm {
+			return
+		}
 		go func() {
 			c, _, err := getClient()
 			if err != nil {
@@ -72,9 +76,19 @@ var rootCmd = &cobra.Command{
 	},
 }
 
+// disablePrewarm is a test hook: the prewarm goroutine reads flag globals
+// that tests re-parse between Execute() calls.
+var disablePrewarm bool
+
 func SetVersion(v string) { rootCmd.Version = v }
 
-func Execute() error { return rootCmd.Execute() }
+func Execute() error {
+	err := rootCmd.Execute()
+	if errors.Is(err, client.ErrDryRun) {
+		return nil // --dry-run suppressed a write; the preview was printed
+	}
+	return err
+}
 
 func init() {
 	rootCmd.PersistentFlags().StringVar(&urlFlag, "url", "", "Metabase URL (overrides METABASE_URL env / config)")
@@ -131,6 +145,7 @@ func getClient() (*client.Client, *config.Credentials, error) {
 	if timingFlag {
 		c.SetTiming(true)
 	}
+	c.SetDryRun(dryRunFlag)
 	return c, creds, nil
 }
 

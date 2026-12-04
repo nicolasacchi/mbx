@@ -9,9 +9,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,7 +35,20 @@ type Client struct {
 	timing         bool
 	maxRetries     int
 	retryBaseDelay time.Duration
+	dryRun         bool
 }
+
+// MaxRetryAfter caps how long a server-supplied Retry-After may make us wait.
+const MaxRetryAfter = 60 * time.Second
+
+// ErrDryRun is returned by a state-changing call suppressed by --dry-run. The
+// intended mutation has already been printed; the CLI treats it as success.
+var ErrDryRun = errors.New("dry-run: request not sent")
+
+// SetDryRun makes every state-changing request a no-op that prints the
+// intended mutation and returns ErrDryRun. Reads (including read-only POSTs
+// such as /api/dataset) are unaffected.
+func (c *Client) SetDryRun(on bool) { c.dryRun = on }
 
 // New constructs a Client. writeAPIKey may be empty (falls back to apiKey).
 // timeout=0 falls back to DefaultTimeout.
@@ -115,27 +130,30 @@ func (c *Client) Prewarm(ctx context.Context) {
 
 // Get performs a GET request.
 func (c *Client) Get(ctx context.Context, path string, params url.Values) ([]byte, error) {
-	return c.do(ctx, http.MethodGet, path, params, nil, false)
+	return c.do(ctx, http.MethodGet, path, params, nil, false, false)
 }
 
-// Post performs a POST with a JSON body.
+// Post performs a POST with a JSON body. It is treated as a WRITE (not
+// retried on 5xx/transport errors, suppressed by --dry-run); use PostQuery
+// for read-only POSTs.
 func (c *Client) Post(ctx context.Context, path string, body any) ([]byte, error) {
-	return c.do(ctx, http.MethodPost, path, nil, body, false)
+	return c.do(ctx, http.MethodPost, path, nil, body, false, false)
 }
 
-// PostQuery is a read-only POST (e.g. /api/dataset for native queries).
+// PostQuery is a read-only POST (e.g. /api/dataset for native queries,
+// /api/card/:id/query): safe to retry and allowed under --dry-run.
 func (c *Client) PostQuery(ctx context.Context, path string, body any) ([]byte, error) {
-	return c.do(ctx, http.MethodPost, path, nil, body, false)
+	return c.do(ctx, http.MethodPost, path, nil, body, false, true)
 }
 
 // PostWrite uses the write API key (or falls back to read key).
 func (c *Client) PostWrite(ctx context.Context, path string, body any) ([]byte, error) {
-	return c.do(ctx, http.MethodPost, path, nil, body, true)
+	return c.do(ctx, http.MethodPost, path, nil, body, true, false)
 }
 
 // PutWrite uses the write API key.
 func (c *Client) PutWrite(ctx context.Context, path string, body any) ([]byte, error) {
-	return c.do(ctx, http.MethodPut, path, nil, body, true)
+	return c.do(ctx, http.MethodPut, path, nil, body, true, false)
 }
 
 // PostStream issues a POST and returns the response body as an io.ReadCloser
@@ -198,7 +216,7 @@ func (c *Client) PostStream(ctx context.Context, path string, body any) (io.Read
 	return resp.Body, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any, useWriteKey bool) ([]byte, error) {
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any, useWriteKey bool, readOnlyPost bool) ([]byte, error) {
 	full := c.baseURL + path
 	if len(query) > 0 {
 		full += "?" + query.Encode()
@@ -211,6 +229,14 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		if err != nil {
 			return nil, fmt.Errorf("marshal body: %w", err)
 		}
+	}
+
+	if c.dryRun && isWrite(method, readOnlyPost) {
+		fmt.Fprintf(os.Stdout, "dry-run: would send %s %s\n", method, path)
+		if len(bodyBytes) > 0 {
+			fmt.Fprintf(os.Stdout, "%s\n", bodyBytes)
+		}
+		return nil, ErrDryRun
 	}
 
 	key := c.apiKey
@@ -253,6 +279,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		resp, err := c.http.Do(req)
 		if err != nil {
 			lastErr = err
+			if !canRetryTransport(method, readOnlyPost, err) {
+				return nil, fmt.Errorf("request failed: %w", &APIError{StatusCode: 0, Method: method, URL: full, Cause: err})
+			}
 			continue
 		}
 
@@ -297,7 +326,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			URL:        full,
 			Body:       string(respBody),
 		}
-		if shouldRetryStatus(resp.StatusCode) && attempt < c.maxRetries {
+		if shouldRetryStatus(method, readOnlyPost, resp.StatusCode) && attempt < c.maxRetries {
 			lastErr = retryableErr{apiErr: apiErr, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 			continue
 		}
@@ -357,8 +386,57 @@ func backoffDelay(lastErr error, attempt int, baseUnit time.Duration) time.Durat
 	return base + jitter
 }
 
-func shouldRetryStatus(code int) bool {
-	return code == 429 || (code >= 500 && code < 600)
+func idempotent(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions:
+		return true
+	}
+	return false
+}
+
+// isWrite reports whether a request changes server state: anything that is
+// not idempotent-read-shaped. GET/HEAD/OPTIONS are reads, POST is a write
+// unless explicitly marked read-only, PUT/DELETE/PATCH are writes.
+func isWrite(method string, readOnlyPost bool) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	case http.MethodPost:
+		return !readOnlyPost
+	}
+	return true
+}
+
+// shouldRetryStatus: 429 is retryable for any method; 5xx only for
+// idempotent methods and read-only POSTs (a gateway 502/504 can follow a
+// committed write).
+func shouldRetryStatus(method string, readOnlyPost bool, code int) bool {
+	if code == 429 {
+		return true
+	}
+	if idempotent(method) {
+		return code >= 500 && code < 600
+	}
+	// Read-only POST (query): only 503; a 500/502/504 can mean the gateway
+	// gave up on a slow query, and re-submitting hammers the replica.
+	return readOnlyPost && code == 503
+}
+
+// canRetryTransport: never after the client's own timeout/deadline or a
+// cancelled context (re-submitting a slow query hammers the replica), and
+// only for idempotent methods or read-only POSTs.
+func canRetryTransport(method string, readOnlyPost bool, err error) bool {
+	if !idempotent(method) && !readOnlyPost {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return false
+	}
+	return true
 }
 
 func parseRetryAfter(s string) time.Duration {
@@ -366,7 +444,11 @@ func parseRetryAfter(s string) time.Duration {
 		return 0
 	}
 	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
+		d := time.Duration(secs) * time.Second
+		if d > MaxRetryAfter {
+			d = MaxRetryAfter
+		}
+		return d
 	}
 	return 0
 }

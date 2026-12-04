@@ -148,7 +148,7 @@ takes 5-30s when funnel/CR cards are involved.`,
 						"average_query_ms": gjson.GetBytes(resp, "average_query_time").Float(),
 					}
 					if overviewDeepFlag {
-						qResp, qErr := c.Post(ctxBg(), fmt.Sprintf("/api/card/%d/query", a.CardID), map[string]any{})
+						qResp, qErr := c.PostQuery(ctxBg(), fmt.Sprintf("/api/card/%d/query", a.CardID), map[string]any{})
 						if qErr != nil {
 							summary["execute_error"] = qErr.Error()
 						} else {
