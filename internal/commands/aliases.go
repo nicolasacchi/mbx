@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -174,6 +173,10 @@ minsan-by-product, funnel, cr-desktop).
 Aliases not found in search are skipped with a stderr warning. Existing aliases
 not in the seed list are preserved (you can hand-edit aliases.toml to add more).
 
+A lookup that fails — a rejected key, an unreachable host, a server error —
+is not a skip: the command fails with that error (non-zero exit) and
+aliases.toml is left untouched, even if other seeds resolved.
+
 --dry-run still runs the (read-only) searches and prints what each alias
 would resolve to, but leaves aliases.toml untouched.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -192,44 +195,61 @@ would resolve to, but leaves aliases.toml untouched.`,
 		// Parallelise the per-seed search + /api/card/:id lookup. Each seed
 		// makes 2 sequential HTTP calls; with errgroup.SetLimit(5) all five
 		// seeds resolve in ~2 RTT instead of ~10 RTT (B2 — saves 750 ms-4 s).
+		//
+		// Results are collected per seed and applied only after every lookup
+		// came back: a lookup that FAILED (bad key, unreachable host, 5xx —
+		// as opposed to a search that simply matched nothing) fails the whole
+		// command, with nothing reported as updated and aliases.toml left
+		// alone. It used to be swallowed into "0 updated, N skipped", exit 0,
+		// and the file rewritten.
 		g := new(errgroup.Group)
 		g.SetLimit(5)
-		var mu sync.Mutex
-		var updated, skipped int
-		for _, seed := range seeds {
-			seed := seed
+		resolved := make([]*aliases.Alias, len(seeds)) // nil = skipped
+		for i, seed := range seeds {
+			i, seed := i, seed
 			if err := validateAliasName(seed.Alias); err != nil {
 				fmt.Fprintf(os.Stderr, "aliases sync: skipping seed — %v\n", err)
-				skipped++
 				continue
 			}
 			g.Go(func() error {
-				a, ok := resolveSeed(c, seed, now)
-				mu.Lock()
-				defer mu.Unlock()
-				if !ok {
-					skipped++
-					return nil
+				a, ok, err := resolveSeed(c, seed, now)
+				if err != nil {
+					return fmt.Errorf("aliases sync: %s: %w", seed.Alias, err)
 				}
-				updated++
-				if dryRunFlag {
-					// Preview only: the store is never saved under
-					// --dry-run, so don't touch it either.
-					current := " (new alias)"
-					if prev, ok := store.Find(a.Alias); ok {
-						current = fmt.Sprintf(" (currently card %d)", prev.CardID)
-					}
-					fmt.Fprintf(cmd.OutOrStdout(), "--dry-run: would set alias %q → card %d (DB %d) %q%s\n",
-						a.Alias, a.CardID, a.DatabaseID, a.Name, current)
-					return nil
+				if ok {
+					resolved[i] = &a
 				}
-				store.Set(a)
-				fmt.Fprintf(os.Stderr, "aliases sync: %-22s → card %d (DB %d) %q\n",
-					a.Alias, a.CardID, a.DatabaseID, a.Name)
 				return nil
 			})
 		}
-		_ = g.Wait()
+		// The first lookup failure, type intact (%w), so its kind and exit
+		// code reach the envelope and main.
+		if err := g.Wait(); err != nil {
+			return err
+		}
+
+		updated, skipped := 0, 0
+		for _, a := range resolved {
+			if a == nil {
+				skipped++ // unusable alias name or no search match; warned above
+				continue
+			}
+			updated++
+			if dryRunFlag {
+				// Preview only: the store is never saved under --dry-run,
+				// so don't touch it either.
+				current := " (new alias)"
+				if prev, ok := store.Find(a.Alias); ok {
+					current = fmt.Sprintf(" (currently card %d)", prev.CardID)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "--dry-run: would set alias %q → card %d (DB %d) %q%s\n",
+					a.Alias, a.CardID, a.DatabaseID, a.Name, current)
+				continue
+			}
+			store.Set(*a)
+			fmt.Fprintf(os.Stderr, "aliases sync: %-22s → card %d (DB %d) %q\n",
+				a.Alias, a.CardID, a.DatabaseID, a.Name)
+		}
 
 		path, _ := aliases.Path()
 		// --dry-run covers local writes too: the searches above are
@@ -250,34 +270,51 @@ would resolve to, but leaves aliases.toml untouched.`,
 }
 
 // resolveSeed handles one alias seed: search Metabase for the card, then GET
-// /api/card/:id for authoritative database_id/name. Returns (Alias, false) on
-// any failure with a stderr warning. Safe to call concurrently.
-func resolveSeed(c *client.Client, seed aliasSeed, now string) (aliases.Alias, bool) {
+// /api/card/:id for authoritative database_id/name. Safe to call concurrently.
+//
+// Three outcomes, and they must not be confused:
+//   - (alias, true, nil): resolved.
+//   - (_, false, nil): the search worked and matched nothing — a skip, with a
+//     stderr warning. The seed just names no saved question on this instance.
+//   - (_, false, err): a lookup failed (auth, network, timeout, 5xx). That is
+//     not "no match": nothing was learned about the seed, and the caller fails
+//     the command. err is the client's error, type intact.
+//
+// The one lookup failure that is tolerated is a 404 from /api/card/:id for a
+// card the search just returned (a stale search index): the search hit's own
+// database_id/name are used, with a warning.
+func resolveSeed(c *client.Client, seed aliasSeed, now string) (aliases.Alias, bool, error) {
 	q := url.Values{}
 	q.Set("q", seed.Search)
 	q.Set("models", "card")
 	resp, err := c.Get(ctxBg(), "/api/search", q)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "aliases sync: %s — search failed: %v\n", seed.Alias, err)
-		return aliases.Alias{}, false
+		return aliases.Alias{}, false, fmt.Errorf("search failed: %w", err)
 	}
 	items := gjson.GetBytes(resp, "data")
 	if !items.IsArray() || len(items.Array()) == 0 {
 		fmt.Fprintf(os.Stderr, "aliases sync: %s — no match for %q\n", seed.Alias, seed.Search)
-		return aliases.Alias{}, false
+		return aliases.Alias{}, false, nil
 	}
 	best := items.Array()[0]
 	cardID := int(best.Get("id").Int())
 	name := best.Get("name").String()
 	dbID := int(best.Get("database_id").Int())
 	// Search sometimes returns a stale database_id; /api/card/:id is authoritative.
-	if cardResp, cerr := c.Get(ctxBg(), fmt.Sprintf("/api/card/%d", cardID), nil); cerr == nil {
+	cardResp, cerr := c.Get(ctxBg(), fmt.Sprintf("/api/card/%d", cardID), nil)
+	switch {
+	case cerr == nil:
 		if v := gjson.GetBytes(cardResp, "database_id").Int(); v > 0 {
 			dbID = int(v)
 		}
 		if n := gjson.GetBytes(cardResp, "name").String(); n != "" {
 			name = n
 		}
+	case isNotFound(cerr):
+		fmt.Fprintf(os.Stderr, "aliases sync: %s — card %d was found by search but GET /api/card/%d answered 404; keeping the search result's database id and name\n",
+			seed.Alias, cardID, cardID)
+	default:
+		return aliases.Alias{}, false, fmt.Errorf("card %d lookup failed: %w", cardID, cerr)
 	}
 	return aliases.Alias{
 		Alias:      seed.Alias,
@@ -285,7 +322,7 @@ func resolveSeed(c *client.Client, seed aliasSeed, now string) (aliases.Alias, b
 		DatabaseID: dbID,
 		Name:       name,
 		UpdatedAt:  now,
-	}, true
+	}, true, nil
 }
 
 func init() {

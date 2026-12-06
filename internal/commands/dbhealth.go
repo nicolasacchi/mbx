@@ -49,7 +49,8 @@ type dbHealthResult struct {
 // `overview`'s JSON output. "database_unreachable" is a domain-specific
 // liveness classification, deliberately not the underlying APIError.Kind()
 // (network/timeout/server_error/…) — callers care whether the DB answers a
-// query at all, not which transport reason it failed for.
+// query at all, not which transport reason it failed for. The one exception
+// is "unexpected_response": the probe got a 2xx that is not a query result.
 func probeOneDB(c *client.Client, d dbEntry) dbHealthResult {
 	res := dbHealthResult{ID: d.ID, Name: d.Name, Engine: d.Engine}
 	if err := probeDBHealth(c, d.ID); err != nil {
@@ -58,6 +59,13 @@ func probeOneDB(c *client.Client, d dbEntry) dbHealthResult {
 		var qe *queryError
 		if errors.As(err, &qe) {
 			res.Error = qe.Message
+			// Something answered 2xx with a body that is not a query result
+			// (a login page, a maintenance notice): that says nothing about
+			// the database, so it is not reported as the database being down
+			// — but it is not reported as healthy either.
+			if qe.Kind == kindUnexpectedResponse {
+				res.Kind = kindUnexpectedResponse
+			}
 		}
 		return res
 	}
@@ -83,6 +91,10 @@ func unreachableDBHintForCard(c *client.Client, cardID int) string {
 		return ""
 	}
 	if probeErr := probeDBHealth(c, dbID); probeErr != nil {
+		var qe *queryError
+		if errors.As(probeErr, &qe) && qe.Kind == kindUnexpectedResponse {
+			return "" // not a verdict on the database: the probe got no query result at all
+		}
 		return fmt.Sprintf("card's database_id=%d unreachable — MySQL KPIs still available via ordini-kpi", dbID)
 	}
 	return ""

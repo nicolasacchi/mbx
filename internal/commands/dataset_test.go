@@ -56,6 +56,17 @@ func TestBodyQueryError(t *testing.T) {
 			wantKind: "unknown_column", wantCode: 3, wantMsg: "Unknown column 'stato' in 'field list'"},
 		{name: "unknown table", body: `{"status":"failed","error":"Table 'db.nope' doesn't exist"}`,
 			wantKind: "unknown_table", wantCode: 3, wantMsg: "Table 'db.nope' doesn't exist"},
+		// "doesn't exist" alone is not an unknown table: this is about an
+		// index, on a table that is real. It used to be classified
+		// unknown_table (exit 3) on the loose substring match.
+		{name: "missing index is not an unknown table", body: `{"status":"failed","error":"Key 'idx_foo' doesn't exist in table 'ordini'"}`,
+			wantKind: "query_error", wantCode: 1, wantMsg: "Key 'idx_foo' doesn't exist in table 'ordini'"},
+		{name: "missing index reported as invalid-query", body: `{"status":"failed","error":"Key 'idx_foo' doesn't exist in table 'ordini'","error_type":"invalid-query"}`,
+			wantKind: "invalid_query", wantCode: 3, wantMsg: "Key 'idx_foo' doesn't exist in table 'ordini'"},
+		{name: "other things that don't exist", body: `{"status":"failed","error":"FUNCTION db.nope doesn't exist"}`,
+			wantKind: "query_error", wantCode: 1, wantMsg: "FUNCTION db.nope doesn't exist"},
+		{name: "unknown table, unquoted", body: `{"status":"failed","error":"Table db.nope doesn't exist","error_type":"invalid-query"}`,
+			wantKind: "unknown_table", wantCode: 3, wantMsg: "Table db.nope doesn't exist"},
 	}
 	for _, tc := range cases {
 		qe := bodyQueryError([]byte(tc.body), 2, tc.sql)
@@ -83,6 +94,35 @@ func TestBodyQueryError(t *testing.T) {
 	}
 	if qe := bodyQueryError([]byte(`{"error":"Table 'db.nope' doesn't exist"}`), 2, ""); qe.Table != "db.nope" {
 		t.Errorf("expected the table from the message, got %+v", qe)
+	}
+	// The index message names a real table: it must not end up in the
+	// envelope's table field as if it were the missing one.
+	if qe := bodyQueryError([]byte(`{"error":"Key 'idx_foo' doesn't exist in table 'ordini'"}`), 2, "SELECT 1 FROM ordini"); qe.Table != "" {
+		t.Errorf("a missing index must not set the unknown-table field, got %+v", qe)
+	}
+}
+
+// TestQuery_MissingIndexIsNotUnknownTable is the same classification seen
+// from the outside: the envelope kind and the exit code of `mbx query`.
+func TestQuery_MissingIndexIsNotUnknownTable(t *testing.T) {
+	srv := failedDatasetServer(t, `{"status":"failed","error":"Key 'idx_foo' doesn't exist in table 'ordini'","data":{"rows":[],"cols":[]}}`)
+
+	stdout, stderr, err := runMbx(t, "query", "SELECT * FROM ordini FORCE INDEX (idx_foo)", "--database", "2", "--url", srv.URL, "--api-key", "k")
+	if err == nil {
+		t.Fatalf("expected an error, got stdout: %q", stdout)
+	}
+	lines := envelopeLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly one envelope line, got %d: %q", len(lines), stderr)
+	}
+	if got := gjson.Get(lines[0], "error.kind").String(); got != "query_error" {
+		t.Errorf("kind = %q, want query_error (not unknown_table): %s", got, lines[0])
+	}
+	if gjson.Get(lines[0], "error.table").Exists() {
+		t.Errorf("no table field expected: %s", lines[0])
+	}
+	if got := exitCodeOf(err); got != 1 {
+		t.Errorf("exit code = %d, want 1", got)
 	}
 }
 

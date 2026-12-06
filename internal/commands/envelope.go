@@ -6,6 +6,7 @@ package commands
 // and dispatch on `kind`.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,10 +114,19 @@ func buildErrorEnvelope(err error) errorEnvelope {
 }
 
 // writeErrorEnvelope prints err's envelope to w as a single JSON line.
+//
+// HTML escaping is off: json.Marshal would turn the "<", ">" and "&" of a
+// message such as "--url <url>" or a quoted HTML body into six-character
+// unicode escapes (backslash, "u003c" and so on), which is valid JSON but
+// unreadable in a terminal and for an agent matching on the text. The envelope goes to stderr, never into a page. It is
+// still exactly one line: the encoder escapes every newline inside a string
+// and ends the document with a single "\n".
 func writeErrorEnvelope(w io.Writer, err error) {
-	b, mErr := json.Marshal(map[string]errorEnvelope{"error": buildErrorEnvelope(err)})
-	if mErr != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if mErr := enc.Encode(map[string]errorEnvelope{"error": buildErrorEnvelope(err)}); mErr != nil {
 		return
 	}
-	fmt.Fprintln(w, string(b))
+	_, _ = w.Write(buf.Bytes())
 }

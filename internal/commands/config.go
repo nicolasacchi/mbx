@@ -341,10 +341,15 @@ var configAddCmd = &cobra.Command{
 	Long: `Writes a [projects.<name>] block to the config file (atomic save, mode
 0600). The first project added becomes default_project automatically.
 
-Re-adding an existing project replaces its url, keys and default_db only;
-hand-written profile fields (audit_db, db_aliases, gotchas, alias_seeds) are
-kept. With --dry-run, prints what would be written (keys redacted) and
-leaves the file untouched.
+Re-adding an existing project (to rotate a key, say) replaces its url and
+api_key. Its write_api_key and default_db are replaced only when
+--write-api-key / --default-db are passed, and kept otherwise — pass
+--write-api-key "" or --default-db 0 to clear them. Hand-written profile
+fields (audit_db, db_aliases, gotchas, alias_seeds) are always kept.
+
+With --dry-run, prints what would be written (keys redacted; "kept" lists
+the fields carried over from the existing project) and leaves the file
+untouched.
 
 NoCredentialsError's remediation has pointed at this command since v0.1;
 this is what makes that message true.`,
@@ -365,12 +370,19 @@ this is what makes that message true.`,
 		if cfg == nil {
 			cfg = &config.Config{}
 		}
-		isFirst, replaced := addProjectToConfig(cfg, name, config.Project{
+		isFirst, replaced, kept := addProjectToConfig(cfg, name, config.Project{
 			URL:         strings.TrimRight(configAddURLFlag, "/"),
 			APIKey:      configAddAPIKeyFlag,
 			WriteAPIKey: configAddWriteAPIKeyFlag,
 			DefaultDB:   configAddDefaultDBFlag,
+		}, projectFlagsGiven{
+			WriteAPIKey: cmd.Flags().Changed("write-api-key"),
+			DefaultDB:   cmd.Flags().Changed("default-db"),
 		})
+		keptNote := ""
+		if len(kept) > 0 {
+			keptNote = fmt.Sprintf(" (kept its %s — pass --write-api-key / --default-db to change them)", strings.Join(kept, " and "))
+		}
 
 		// --dry-run is the global flag the HTTP client enforces for API
 		// writes; this write goes to a local file and never reaches the
@@ -380,6 +392,8 @@ this is what makes that message true.`,
 			if replaced {
 				action = "replace"
 			}
+			// What would actually be written — after the merge with an
+			// existing project, not just what this invocation's flags say.
 			proj := cfg.Projects[name]
 			preview := map[string]any{
 				"dry_run":       true,
@@ -392,9 +406,12 @@ this is what makes that message true.`,
 				"set_default":   isFirst,
 				"config_path":   mustConfigPath(),
 			}
+			if len(kept) > 0 {
+				preview["kept"] = kept
+			}
 			marshaled, _ := json.MarshalIndent(preview, "", "  ")
 			fmt.Fprintln(cmd.OutOrStdout(), string(marshaled))
-			fmt.Fprintf(os.Stderr, "--dry-run: would %s project %q in %s, no changes made\n", action, name, mustConfigPath())
+			fmt.Fprintf(os.Stderr, "--dry-run: would %s project %q in %s%s, no changes made\n", action, name, mustConfigPath(), keptNote)
 			return nil
 		}
 
@@ -405,7 +422,7 @@ this is what makes that message true.`,
 		path, _ := config.Path()
 		switch {
 		case replaced:
-			fmt.Fprintf(os.Stderr, "wrote %s — replaced url/keys/default_db of existing project %q\n", path, name)
+			fmt.Fprintf(os.Stderr, "wrote %s — replaced url/api_key of existing project %q%s\n", path, name, keptNote)
 		case isFirst:
 			fmt.Fprintf(os.Stderr, "wrote %s — project %q added and set as default\n", path, name)
 		default:
@@ -415,22 +432,53 @@ this is what makes that message true.`,
 	},
 }
 
+// projectFlagsGiven records which of `config add`'s optional flags were
+// explicitly passed (cmd.Flags().Changed) — as opposed to left at their zero
+// default. Only matters when the project already exists.
+type projectFlagsGiven struct {
+	WriteAPIKey bool // --write-api-key
+	DefaultDB   bool // --default-db
+}
+
 // addProjectToConfig inserts a named project entry — or, when the name
-// already exists, replaces its url / keys / default_db while keeping the
-// hand-written instance profile (audit_db, db_aliases, gotchas, alias_seeds),
-// which `config add` has no flags for and used to wipe along with the rest of
-// the block. Sets the project as default when the config had none yet. Split
-// out from RunE so it's testable without cobra flag plumbing. Returns isFirst
-// (this was the first project ever added) and replaced (name already existed,
-// so the caller can report that honestly instead of always saying "added").
-// The two are mutually exclusive: a first-ever project can't already exist.
-func addProjectToConfig(cfg *config.Config, name string, proj config.Project) (isFirst, replaced bool) {
+// already exists, replaces it while keeping what the invocation did not
+// spell out:
+//
+//   - url and api_key are always replaced (both flags are required).
+//   - write_api_key and default_db are replaced only when their flag was
+//     given. Re-adding a project to rotate its key ("config add p1 --url …
+//     --api-key …") used to write write_api_key = "" and default_db = 0: the
+//     next query silently moved to the built-in DB 2 and writes went out with
+//     the read key.
+//   - the hand-written instance profile (audit_db, db_aliases, gotchas,
+//     alias_seeds), which `config add` has no flags for, is always kept.
+//
+// Sets the project as default when the config had none yet. Split out from
+// RunE so it's testable without cobra flag plumbing. Returns isFirst (this
+// was the first project ever added), replaced (name already existed, so the
+// caller can report that honestly instead of always saying "added") — the
+// two are mutually exclusive: a first-ever project can't already exist — and
+// kept: the names of the non-empty fields carried over from the existing
+// project ("write_api_key", "default_db"), for the caller's message.
+func addProjectToConfig(cfg *config.Config, name string, proj config.Project, given projectFlagsGiven) (isFirst, replaced bool, kept []string) {
 	if cfg.Projects == nil {
 		cfg.Projects = map[string]config.Project{}
 	}
 	isFirst = len(cfg.Projects) == 0
 	existing, replaced := cfg.Projects[name]
 	if replaced {
+		if !given.WriteAPIKey {
+			proj.WriteAPIKey = existing.WriteAPIKey
+			if existing.WriteAPIKey != "" {
+				kept = append(kept, "write_api_key")
+			}
+		}
+		if !given.DefaultDB {
+			proj.DefaultDB = existing.DefaultDB
+			if existing.DefaultDB != 0 {
+				kept = append(kept, "default_db")
+			}
+		}
 		proj.AuditDB = existing.AuditDB
 		proj.DBAliases = existing.DBAliases
 		proj.Gotchas = existing.Gotchas
@@ -440,7 +488,7 @@ func addProjectToConfig(cfg *config.Config, name string, proj config.Project) (i
 	if isFirst {
 		cfg.DefaultProject = name
 	}
-	return isFirst, replaced
+	return isFirst, replaced, kept
 }
 
 // validateConfigURLScheme is SEC-001, originally landed early (Wave 2) as a
@@ -457,8 +505,8 @@ func init() {
 	configDoctorCmd.Flags().BoolVar(&configDoctorRequireFlag, "require", false, "Fail (typed error, non-zero exit) on any non-OK doctor result, including a probe that --json alone only reports")
 	configAddCmd.Flags().StringVar(&configAddURLFlag, "url", "", "Metabase base URL (required; https://, or http:// for localhost)")
 	configAddCmd.Flags().StringVar(&configAddAPIKeyFlag, "api-key", "", "Metabase API key (required)")
-	configAddCmd.Flags().StringVar(&configAddWriteAPIKeyFlag, "write-api-key", "", "Optional separate write key")
-	configAddCmd.Flags().IntVar(&configAddDefaultDBFlag, "default-db", 0, "Default database ID for this project (0 = fleet default, DB 2)")
+	configAddCmd.Flags().StringVar(&configAddWriteAPIKeyFlag, "write-api-key", "", "Optional separate write key (re-adding a project without this flag keeps its current one)")
+	configAddCmd.Flags().IntVar(&configAddDefaultDBFlag, "default-db", 0, "Default database ID for this project (0 = fleet default, DB 2; re-adding a project without this flag keeps its current one)")
 	configCmd.AddCommand(configDoctorCmd, configShowCmd, configPathCmd, configAddCmd)
 }
 

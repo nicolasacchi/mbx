@@ -404,7 +404,7 @@ func resolveCardID(arg string) (int, int, error) {
 	}
 	a, ok := store.Find(arg)
 	if !ok {
-		return 0, 0, fmt.Errorf("alias %q not found — run 'mbx aliases sync' or 'mbx aliases list'", arg)
+		return 0, 0, validationErrorf("alias %q not found — run 'mbx aliases sync' or 'mbx aliases list'", arg)
 	}
 	return a.CardID, a.DatabaseID, nil
 }
