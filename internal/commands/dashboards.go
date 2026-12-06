@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/tidwall/gjson"
 
+	"github.com/nicolasacchi/mbx/internal/client"
 	"github.com/nicolasacchi/mbx/internal/output"
 )
 
@@ -191,13 +193,14 @@ var (
 // sent like parameter_mappings/series/action_id), append exactly one new
 // dashcard, then PUT the whole thing back.
 //
-// The GET -> PUT sequence has no server-side locking, so two extra checks
-// bracket the PUT: a second GET immediately before it (abort, no PUT, if the
-// dashboard's structural fingerprint moved since the first GET — see
-// dashboardFingerprint), and a post-write check that every pre-existing
-// dashcard id is still in the PUT response (see missingDashcardIDs). They
-// narrow the lost-update window and detect a loss; they don't make the
-// write atomic.
+// The GET -> PUT sequence has no server-side locking, so it is not atomic.
+// What keeps the lost-update window as small as it can be: the dashboard is
+// read ONCE, the PUT body is built from that read with only local
+// computation in between, and the PUT is sent at most once (client.PutWrite
+// never retries — a retry after a backoff would re-send a stale body). The
+// post-write check that every pre-existing dashcard id is still in the PUT
+// response (see missingDashcardIDs) is what detects a card that was lost
+// all the same.
 var dashboardsAddCardCmd = &cobra.Command{
 	Use:   "add-card <dashboard> <card>",
 	Short: "Attach a card to a dashboard (requires --yes)",
@@ -220,17 +223,22 @@ tab's cards only, 0 for an empty tab; over all cards when the dashboard has
 no tabs). --dry-run performs the GET (needed to compute the accurate
 preview) but skips the PUT.
 
-The read-modify-write is NOT atomic. To keep the window small, the command
-reads the dashboard a second time immediately before the PUT and aborts
-without writing anything if its cards or tabs changed since the first read
-(compared by dashcard id/card/position/size/tab and by tab ids — not by view
-counters or timestamps); re-run in that case. After the PUT it checks that
-every card that was on the dashboard before is still in the response, and
-fails, listing the missing dashcard ids, if one is gone: 'mbx dashboards
-revisions <dashboard>' shows the history to recover from. A change that
-lands in the short interval between the second read and the PUT is still
-overwritten (last write wins, per Metabase's normal PUT semantics), so don't
+The read-modify-write is NOT atomic. The dashboard is read once and the PUT
+is built from that read and sent straight after it, but a change made in the
+Metabase UI (or by another add-card) between the read and the write is
+overwritten — last write wins, per Metabase's normal PUT semantics. Don't
 run concurrent add-cards against the same dashboard.
+
+The PUT is never retried, whatever the failure: re-sending the same body
+later would overwrite anything added to the dashboard in the meantime. If it
+fails, the error says whether the write was not applied (a 429 or other 4xx:
+safe to re-run) or may have been applied (a 5xx or a network error: check
+'mbx dashboards cards <dashboard>' before re-running).
+
+After a successful PUT the command checks that every card that was on the
+dashboard before is still in the response. That check is what detects a lost
+card: it fails, listing the missing dashcard ids, if one is gone, and 'mbx
+dashboards revisions <dashboard>' shows the history to recover from.
 
 Requires --yes (or --confirm / MBX_CONFIRM=1). Uses MBX_WRITE_API_KEY if
 set, otherwise falls back to METABASE_API_KEY.`,
@@ -264,12 +272,22 @@ set, otherwise falls back to METABASE_API_KEY.`,
 			}
 		}
 
-		// Mandatory read-first. Abort before any write if the GET fails or
-		// the response doesn't carry a dashcards array at all — never fall
-		// back to constructing one from scratch.
+		// Mandatory read-first — the ONE read the PUT body is built from.
+		// Everything between here and the PUT is local computation, so this
+		// is as close to the write as a read can get. Abort before any write
+		// if the GET fails, the body isn't valid JSON, or the response
+		// doesn't carry a dashcards array at all — never fall back to
+		// constructing one from scratch.
 		resp, err := c.Get(ctxBg(), fmt.Sprintf("/api/dashboard/%d", dashID), nil)
 		if err != nil {
 			return fmt.Errorf("GET dashboard %d (aborting before any write): %w", dashID, err)
+		}
+		// gjson is lenient: from a body cut off at a dashcard boundary (a
+		// proxy body limit, say) it returns a shorter dashcards array rather
+		// than an error, and the PUT would then delete the missing cards. So
+		// the whole body must parse before gjson is allowed near it.
+		if !json.Valid(resp) {
+			return fmt.Errorf("GET dashboard %d returned a body that is not valid JSON (%d bytes — truncated, or not a Metabase response) — aborting before any write: a PUT built from an incomplete dashcards array would delete the cards it is missing", dashID, len(resp))
 		}
 		dashcardsResult := gjson.GetBytes(resp, "dashcards")
 		if !dashcardsResult.Exists() || !dashcardsResult.IsArray() {
@@ -314,12 +332,12 @@ set, otherwise falls back to METABASE_API_KEY.`,
 				}
 			}
 			if !hasTargetTab {
-				return fmt.Errorf("--tab %d not found on dashboard %d (existing tab ids: %v)", addCardTabFlag, dashID, tabIDs)
+				return validationErrorf("--tab %d not found on dashboard %d (existing tab ids: %v)", addCardTabFlag, dashID, tabIDs)
 			}
 		case len(tabIDs) > 0:
 			targetTab, hasTargetTab = tabIDs[0], true
 		case cmd.Flags().Changed("tab"):
-			return fmt.Errorf("--tab %d given but dashboard %d has no tabs", addCardTabFlag, dashID)
+			return validationErrorf("--tab %d given but dashboard %d has no tabs", addCardTabFlag, dashID)
 		}
 
 		row := addCardRowFlag
@@ -367,37 +385,16 @@ set, otherwise falls back to METABASE_API_KEY.`,
 			return err
 		}
 
-		// Second read, immediately before the write: the PUT body above was
-		// built from the first GET, so anything that changed on the
-		// dashboard since then (a concurrent add-card, someone editing in
-		// the Metabase UI) would be overwritten by it. Compare a structural
-		// fingerprint — NOT the raw bytes, whose embedded card objects carry
-		// view counters/timestamps that move when someone merely opens the
-		// dashboard — and abort with no PUT on any difference. A failed
-		// second GET, or one without a dashcards array, aborts too. The PUT
-		// body itself still comes from the first GET, untouched.
-		recheck, err := c.Get(ctxBg(), fmt.Sprintf("/api/dashboard/%d", dashID), nil)
-		if err != nil {
-			return fmt.Errorf("re-read dashboard %d before write (aborting, nothing was written): %w", dashID, err)
-		}
-		before, _ := dashboardFingerprint(resp)
-		after, ok := dashboardFingerprint(recheck)
-		if !ok {
-			return fmt.Errorf("re-read of dashboard %d before write has no \"dashcards\" array — aborting, nothing was written", dashID)
-		}
-		if before != after {
-			return fmt.Errorf("dashboard %d changed between read and write — nothing was written; re-run", dashID)
-		}
-
+		// Sent at most once — PutWrite never retries (see its doc comment).
 		putResp, err := c.PutWrite(ctxBg(), fmt.Sprintf("/api/dashboard/%d", dashID), putBody)
 		if err != nil {
-			return err
+			return withHint(err, putFailureHint(err, dashID))
 		}
 
 		// Post-write check: when the response carries the resulting
 		// dashcards, every id that existed before must still be there. One
-		// that isn't means this PUT (racing an edit inside the remaining
-		// window, or a server that treated the body differently than
+		// that isn't means this PUT (racing an edit between the read and
+		// the write, or a server that treated the body differently than
 		// expected) removed a card — not a success, even though the PUT
 		// returned 2xx. A response without a dashcards array can't be
 		// checked and keeps the previous behaviour.
@@ -455,36 +452,23 @@ func autoPlacementRow(existing []gjson.Result, onTab bool, tab int64) int {
 	return max
 }
 
-// dashboardFingerprint reduces a GET /api/dashboard/:id response to the
-// parts add-card's PUT would clobber if they changed underneath it: the
-// ordered dashcards as (id, card_id, row, col, size_x, size_y,
-// dashboard_tab_id) and the ordered tab ids. Everything else — notably the
-// embedded card objects, whose view counters and last-used timestamps
-// change when someone merely opens the dashboard — is deliberately left
-// out, so two reads of an untouched dashboard always compare equal. Values
-// are taken as their raw JSON tokens, so null, 0 and absent stay distinct.
-// ok is false when the response has no dashcards array at all.
-func dashboardFingerprint(resp []byte) (fp string, ok bool) {
-	dashcards := gjson.GetBytes(resp, "dashcards")
-	if !dashcards.IsArray() {
-		return "", false
+// putFailureHint tells the user what state a failed add-card PUT left the
+// dashboard in. Only a 4xx (429 included) is a definite "the server turned
+// the request away": it was not applied and the command can simply be
+// re-run. Anything else — a 5xx (a gateway 502/504 can follow a committed
+// write), a transport error after the request went out, a refused redirect
+// — leaves it unknown, and since add-card is not idempotent (a re-run
+// attaches the card a second time) the dashboard has to be checked first.
+// Empty for the client-level --dry-run sentinel, which is not a failure.
+func putFailureHint(err error, dashID int) string {
+	if errors.Is(err, client.ErrDryRun) {
+		return ""
 	}
-	var b strings.Builder
-	b.WriteString("dashcards:")
-	for _, dc := range dashcards.Array() {
-		b.WriteByte('(')
-		for _, key := range []string{"id", "card_id", "row", "col", "size_x", "size_y", "dashboard_tab_id"} {
-			b.WriteString(dc.Get(key).Raw)
-			b.WriteByte(',')
-		}
-		b.WriteByte(')')
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 {
+		return fmt.Sprintf("the write was not applied — dashboard %d is unchanged and add-card can be re-run", dashID)
 	}
-	b.WriteString(";tabs:")
-	for _, t := range gjson.GetBytes(resp, "tabs").Array() {
-		b.WriteString(t.Get("id").Raw)
-		b.WriteByte(',')
-	}
-	return b.String(), true
+	return fmt.Sprintf("the write may or may not have been applied — the PUT is never retried; check 'mbx dashboards cards %d' before re-running add-card, or the card may be attached twice", dashID)
 }
 
 // missingDashcardIDs returns the ids of the pre-write dashcards that are

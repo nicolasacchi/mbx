@@ -13,11 +13,13 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -77,7 +79,7 @@ func New(baseURL, apiKey, writeAPIKey string, verbose bool, timeout time.Duratio
 		maxRetries, retryBaseDelay = testRetryTuning.maxRetries, testRetryTuning.baseDelay
 	}
 	return &Client{
-		http:           &http.Client{Timeout: timeout, Transport: transport},
+		http:           &http.Client{Timeout: timeout, Transport: transport, CheckRedirect: checkRedirect},
 		apiKey:         apiKey,
 		writeAPIKey:    writeAPIKey,
 		baseURL:        baseURL,
@@ -145,7 +147,11 @@ func (c *Client) PostWrite(ctx context.Context, path string, body any) ([]byte, 
 	return c.do(ctx, http.MethodPost, path, nil, body, true, false)
 }
 
-// PutWrite uses the write API key.
+// PutWrite uses the write API key. It is sent AT MOST ONCE: never retried on
+// a 5xx, a transport error or a 429 (see shouldRetryStatus). The only PUT in
+// mbx replaces a dashboard's whole dashcards array with a body built from an
+// earlier read; re-sending that body after a backoff would delete whatever
+// was added to the dashboard in the meantime.
 func (c *Client) PutWrite(ctx context.Context, path string, body any) ([]byte, error) {
 	return c.do(ctx, http.MethodPut, path, nil, body, true, false)
 }
@@ -153,7 +159,8 @@ func (c *Client) PutWrite(ctx context.Context, path string, body any) ([]byte, e
 // PostStream issues a POST and returns the response body as an io.ReadCloser
 // for the caller to drain. Caller MUST Close. No retry — streaming bodies
 // can't be replayed. Used for large CSV/XLSX exports to avoid buffering
-// hundreds of MB in memory.
+// hundreds of MB in memory. A 2xx response whose Content-Type is text/html
+// is returned as an *UnexpectedResponseError, never as a stream.
 func (c *Client) PostStream(ctx context.Context, path string, body any) (io.ReadCloser, error) {
 	full := c.baseURL + path
 	var bodyBytes []byte
@@ -179,6 +186,9 @@ func (c *Client) PostStream(ctx context.Context, path string, body any) (io.Read
 	start := time.Now()
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if rr := asRedirectRefused(err); rr != nil {
+			return nil, rr
+		}
 		// No retry loop here (see the doc comment above), so this is the
 		// only place a PostStream transport failure can be classified —
 		// wrap it the same way do() does so Kind() sees "timeout"/"network"
@@ -202,6 +212,20 @@ func (c *Client) PostStream(ctx context.Context, path string, body any) (io.Read
 			Method:     http.MethodPost,
 			URL:        full,
 			Body:       string(respBody),
+		}
+	}
+	// A 2xx HTML page is never export data: it is a login/SSO or proxy page
+	// answering in Metabase's place. Streaming it to stdout would hand the
+	// caller a "CSV" full of markup with exit 0.
+	if ct := resp.Header.Get("Content-Type"); isHTML(ct) {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, htmlSnippetBytes))
+		resp.Body.Close()
+		return nil, &UnexpectedResponseError{
+			Method:      http.MethodPost,
+			URL:         full,
+			StatusCode:  resp.StatusCode,
+			ContentType: ct,
+			Snippet:     strings.Join(strings.Fields(string(snippet)), " "),
 		}
 	}
 	if c.timing {
@@ -272,6 +296,11 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		start := time.Now()
 		resp, err := c.http.Do(req)
 		if err != nil {
+			if rr := asRedirectRefused(err); rr != nil {
+				// Not a transport failure and never retried: the server
+				// answered, and the answer was a redirect mbx won't follow.
+				return nil, rr
+			}
 			lastErr = err
 			if !canRetryTransport(method, readOnlyPost, err) {
 				return nil, fmt.Errorf("request failed: %w", &APIError{StatusCode: 0, Method: method, URL: full, Cause: err})
@@ -380,17 +409,9 @@ func backoffDelay(lastErr error, attempt int, baseUnit time.Duration) time.Durat
 	return base + jitter
 }
 
-func idempotent(method string) bool {
-	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions:
-		return true
-	}
-	return false
-}
-
-// isWrite reports whether a request changes server state: anything that is
-// not idempotent-read-shaped. GET/HEAD/OPTIONS are reads, POST is a write
-// unless explicitly marked read-only, PUT/DELETE/PATCH are writes.
+// isWrite reports whether a request changes server state: GET/HEAD/OPTIONS
+// are reads, POST is a write unless explicitly marked read-only,
+// PUT/DELETE/PATCH are writes.
 func isWrite(method string, readOnlyPost bool) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -401,26 +422,36 @@ func isWrite(method string, readOnlyPost bool) bool {
 	return true
 }
 
-// shouldRetryStatus: 429 is retryable for any method; 5xx only for
-// idempotent methods and read-only POSTs (a gateway 502/504 can follow a
-// committed write).
+// shouldRetryStatus decides whether a non-2xx response is retried:
+//
+//   - reads (GET/HEAD/OPTIONS): 429 and any 5xx.
+//   - read-only POST (a query): 429 and 503 only — a 500/502/504 can mean the
+//     gateway gave up on a slow query, and re-submitting hammers the replica.
+//   - write POST: 429 only. The request was turned away before it was
+//     applied, and its body does not depend on server state. Never on a 5xx
+//     (a gateway 502/504 can follow a committed write).
+//   - PUT/DELETE/PATCH: never, not even on 429. HTTP calls PUT idempotent,
+//     but mbx's PUT replaces server state with a body built from an earlier
+//     read; after a backoff (up to MaxRetryAfter per attempt) that body is
+//     stale, and re-sending it deletes whatever changed in the meantime.
 func shouldRetryStatus(method string, readOnlyPost bool, code int) bool {
-	if code == 429 {
-		return true
+	switch {
+	case method == http.MethodPost && readOnlyPost:
+		return code == 429 || code == 503
+	case method == http.MethodPost:
+		return code == 429
+	case !isWrite(method, readOnlyPost):
+		return code == 429 || (code >= 500 && code < 600)
 	}
-	if idempotent(method) {
-		return code >= 500 && code < 600
-	}
-	// Read-only POST (query): only 503; a 500/502/504 can mean the gateway
-	// gave up on a slow query, and re-submitting hammers the replica.
-	return readOnlyPost && code == 503
+	return false
 }
 
-// canRetryTransport: never after the client's own timeout/deadline or a
-// cancelled context (re-submitting a slow query hammers the replica), and
-// only for idempotent methods or read-only POSTs.
+// canRetryTransport: only for reads and read-only POSTs (a write may have
+// reached the server before the connection failed), and never after the
+// client's own timeout/deadline or a cancelled context (re-submitting a slow
+// query hammers the replica).
 func canRetryTransport(method string, readOnlyPost bool, err error) bool {
-	if !idempotent(method) && !readOnlyPost {
+	if isWrite(method, readOnlyPost) {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -431,6 +462,82 @@ func canRetryTransport(method string, readOnlyPost bool, err error) bool {
 		return false
 	}
 	return true
+}
+
+// maxRedirects matches net/http's default limit, which setting CheckRedirect
+// replaces.
+const maxRedirects = 10
+
+// checkRedirect is the http.Client redirect policy. net/http re-sends custom
+// headers on a redirect, so following one to another origin would hand
+// X-API-Key (and, on a 307/308, the request body) to whatever host the
+// Location header names — or send them in plaintext on an https -> http
+// downgrade. A redirect is followed only when it stays on the origin
+// (scheme, host and port) of the original request AND keeps the request
+// method: net/http rewrites a redirected POST/PUT into a body-less GET on
+// 301/302/303, whose 200 answer would then be reported as the result of a
+// query or write that was never sent.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	orig := via[0]
+	switch {
+	case !sameOrigin(orig.URL, req.URL):
+		return &RedirectRefusedError{Method: orig.Method, URL: orig.URL.String(), Target: origin(req.URL)}
+	case req.Method != orig.Method:
+		return &RedirectRefusedError{Method: orig.Method, URL: orig.URL.String(), Target: origin(req.URL), MethodChanged: req.Method}
+	case len(via) >= maxRedirects:
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	return nil
+}
+
+// asRedirectRefused extracts checkRedirect's refusal from the *url.Error
+// http.Client.Do wraps it in. nil for any other error.
+func asRedirectRefused(err error) *RedirectRefusedError {
+	var rr *RedirectRefusedError
+	if !errors.As(err, &rr) {
+		return nil
+	}
+	return rr
+}
+
+// origin renders a URL's scheme://host[:port] — no path or query, which a
+// Location header is free to fill with anything.
+func origin(u *url.URL) string { return u.Scheme + "://" + u.Host }
+
+// sameOrigin compares scheme, hostname and port, treating an absent port as
+// the scheme's default (https://h and https://h:443 are one origin).
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
+}
+
+// htmlSnippetBytes bounds how much of an unexpected HTML body is read for
+// the error message.
+const htmlSnippetBytes = 200
+
+func isHTML(contentType string) bool {
+	mt, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mt = strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0])
+	}
+	return strings.EqualFold(mt, "text/html")
 }
 
 func parseRetryAfter(s string) time.Duration {

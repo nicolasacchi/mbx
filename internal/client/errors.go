@@ -134,3 +134,51 @@ func classifyTransportErr(cause error) string {
 	}
 	return "client_error"
 }
+
+// RedirectRefusedError is returned when the server answers with a redirect
+// mbx will not follow (see checkRedirect): one that leaves the configured
+// origin, or one that would turn the request into a different method.
+// Nothing was sent to the redirect target — the API key never left the
+// configured host. Never retried.
+type RedirectRefusedError struct {
+	// Method and URL are the original request.
+	Method string
+	URL    string
+	// Target is the redirect target's scheme://host[:port].
+	Target string
+	// MethodChanged is the method the redirect would have switched to, set
+	// only for a same-origin redirect refused for that reason.
+	MethodChanged string
+}
+
+func (e *RedirectRefusedError) Error() string {
+	if e.MethodChanged != "" {
+		return fmt.Sprintf("%s %s: refusing to follow a redirect to %s that would turn the request into a %s — nothing was sent to the new location; set the Metabase URL (--url / METABASE_URL / config.toml) to its final location",
+			e.Method, e.URL, e.Target, e.MethodChanged)
+	}
+	return fmt.Sprintf("%s %s: refusing to follow a redirect to %s (a different scheme, host or port) — the API key was not sent there; set the Metabase URL (--url / METABASE_URL / config.toml) to its final location",
+		e.Method, e.URL, e.Target)
+}
+
+func (e *RedirectRefusedError) Kind() string  { return "redirect_refused" }
+func (e *RedirectRefusedError) ExitCode() int { return 1 }
+
+// UnexpectedResponseError is returned when a 2xx response is not what the
+// endpoint serves — today, an HTML page (a login/SSO or proxy page) where
+// export data was expected.
+type UnexpectedResponseError struct {
+	Method      string
+	URL         string
+	StatusCode  int
+	ContentType string
+	// Snippet is the start of the body, whitespace-collapsed.
+	Snippet string
+}
+
+func (e *UnexpectedResponseError) Error() string {
+	return fmt.Sprintf("%s %s: %d with Content-Type %q instead of export data — a login or proxy page is answering in Metabase's place; body starts: %s",
+		e.Method, e.URL, e.StatusCode, e.ContentType, e.Snippet)
+}
+
+func (e *UnexpectedResponseError) Kind() string  { return "unexpected_response" }
+func (e *UnexpectedResponseError) ExitCode() int { return 1 }
