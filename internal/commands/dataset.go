@@ -10,12 +10,16 @@ package commands
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tidwall/gjson"
 
@@ -26,7 +30,9 @@ import (
 // what the error envelope (envelope.go) renders with table/column/hint/db,
 // and what maps a SQL mistake to the validation exit code.
 //
-// Kind is one of unknown_column, unknown_table, invalid_query, query_error.
+// Kind is one of unknown_column, unknown_table, invalid_query, query_error —
+// or unexpected_response when the 2xx body is not a query result at all (see
+// checkQueryResponse).
 type queryError struct {
 	Kind    string
 	Message string
@@ -36,7 +42,12 @@ type queryError struct {
 	DB      int
 }
 
-func (e *queryError) Error() string { return "query error: " + e.Message }
+func (e *queryError) Error() string {
+	if e.Kind == kindUnexpectedResponse {
+		return e.Message // not a query failure: the message names what came back instead
+	}
+	return "query error: " + e.Message
+}
 
 // ExitCode is 3 (validation) for a failure the caller can fix by changing
 // the query, 1 for anything else (a dead database, a driver error).
@@ -67,11 +78,12 @@ func newQueryError(errMsg, errType string, db int, sql string) *queryError {
 		}
 		qe.Table = guessTableFromSQL(sql)
 		qe.Hint = gotchaHint(db, qe.Table, qe.Column)
-	case strings.Contains(errMsg, "doesn't exist"):
+	case reUnknownTable.MatchString(errMsg):
+		// Only MySQL's "Table 'db.t' doesn't exist". A bare "doesn't exist"
+		// is not enough: "Key 'idx_foo' doesn't exist in table 'ordini'" is
+		// about an index, and the table it names is real.
 		qe.Kind = "unknown_table"
-		if m := reUnknownTable.FindStringSubmatch(errMsg); len(m) > 1 {
-			qe.Table = m[1]
-		}
+		qe.Table = reUnknownTable.FindStringSubmatch(errMsg)[1]
 	case errType == "invalid-query":
 		qe.Kind = "invalid_query"
 	default:
@@ -81,9 +93,12 @@ func newQueryError(errMsg, errType string, db int, sql string) *queryError {
 }
 
 // bodyQueryError returns the failure carried in a 2xx query response body,
-// or nil when the query succeeded. A failure is a non-empty "error" or
+// or nil when it carries none. A failure is a non-empty "error" or
 // "status":"failed" (Metabase reports a database whose connection cannot be
-// opened that way).
+// opened that way). nil does NOT mean the query succeeded — the body may not
+// be a query result at all; the JSON query paths go through
+// checkQueryResponse for that. streamExport uses this directly, because an
+// export body (CSV, a json-format export) legitimately is not one.
 func bodyQueryError(resp []byte, db int, sql string) *queryError {
 	msg := gjson.GetBytes(resp, "error").String()
 	if msg == "" {
@@ -93,6 +108,77 @@ func bodyQueryError(resp []byte, db int, sql string) *queryError {
 		msg = "query status failed"
 	}
 	return newQueryError(msg, gjson.GetBytes(resp, "error_type").String(), db, sql)
+}
+
+// kindUnexpectedResponse is the envelope kind for a 2xx response to a query
+// endpoint whose body is not a query result.
+const kindUnexpectedResponse = "unexpected_response"
+
+// checkQueryResponse is the one definition of "this query succeeded", shared
+// by runDataset and runCardQuery (and so by probeDBHealth). A 2xx status and
+// the absence of a failure marker are not enough: an SSO or proxy login page
+// (200, text/html), a {"message":"maintenance"} body, an empty object or a
+// truncated JSON document carry no "error" either, and used to be rendered as
+// an empty result with exit 0 — or, for the health probe, as a live database.
+//
+// So after the failure check the body must be valid JSON AND look like a
+// result: data.rows is an array, or status is "completed". Anything else is a
+// *queryError of kind unexpected_response (exit 1) whose message quotes the
+// start of the body, since what came back is the only clue to what answered.
+func checkQueryResponse(resp []byte, db int, sql, endpoint string) error {
+	if qe := bodyQueryError(resp, db, sql); qe != nil {
+		return qe
+	}
+	reason := ""
+	switch {
+	case len(bytes.TrimSpace(resp)) == 0:
+		reason = "the body is empty"
+	case !json.Valid(resp):
+		reason = "the body is not valid JSON"
+	case !gjson.GetBytes(resp, "data.rows").IsArray() && gjson.GetBytes(resp, "status").String() != "completed":
+		reason = `the body has neither data.rows nor status "completed"`
+	default:
+		return nil
+	}
+	msg := fmt.Sprintf("unexpected response from %s: not a query result (%s)", endpoint, reason)
+	if snippet := bodySnippet(resp); snippet != "" {
+		msg += ": " + snippet
+	}
+	return &queryError{Kind: kindUnexpectedResponse, Message: msg, DB: db}
+}
+
+// bodySnippetMax bounds how much of an unexpected body is quoted in an error.
+const bodySnippetMax = 120
+
+// bodySnippet is the start of body on a single line, for an error message:
+// runs of whitespace (newlines included) collapse to one space, control and
+// invalid bytes are dropped, and it is cut at about bodySnippetMax bytes on a
+// rune boundary, with "…" marking the cut.
+func bodySnippet(body []byte) string {
+	var b strings.Builder
+	space := false
+	for _, r := range string(body) { // ranges by rune; invalid bytes come out as U+FFFD
+		switch {
+		case unicode.IsSpace(r):
+			space = b.Len() > 0
+			continue
+		case r == utf8.RuneError || unicode.IsControl(r):
+			continue
+		}
+		need := utf8.RuneLen(r)
+		if space {
+			need++ // the single space standing in for the whitespace run
+		}
+		if b.Len()+need > bodySnippetMax {
+			return b.String() + "…"
+		}
+		if space {
+			b.WriteByte(' ')
+			space = false
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // runDataset runs a native SQL query through POST /api/dataset and returns
@@ -116,8 +202,8 @@ func runDataset(ctx context.Context, c *client.Client, db int, sql string, maxRo
 	if err != nil {
 		return nil, withDB(err, db)
 	}
-	if qe := bodyQueryError(resp, db, sql); qe != nil {
-		return nil, qe
+	if err := checkQueryResponse(resp, db, sql, "POST /api/dataset"); err != nil {
+		return nil, err
 	}
 	return resp, nil
 }
@@ -127,12 +213,13 @@ func runDataset(ctx context.Context, c *client.Client, db int, sql string, maxRo
 // buildCardQueryBody ({} for the card's defaults). The SQL is not known here;
 // the database id is taken from the response when Metabase includes it.
 func runCardQuery(ctx context.Context, c *client.Client, cardID int, body map[string]any) ([]byte, error) {
-	resp, err := c.PostQuery(ctx, fmt.Sprintf("/api/card/%d/query", cardID), body)
+	path := fmt.Sprintf("/api/card/%d/query", cardID)
+	resp, err := c.PostQuery(ctx, path, body)
 	if err != nil {
 		return nil, err
 	}
-	if qe := bodyQueryError(resp, int(gjson.GetBytes(resp, "database_id").Int()), ""); qe != nil {
-		return nil, qe
+	if err := checkQueryResponse(resp, int(gjson.GetBytes(resp, "database_id").Int()), "", "POST "+path); err != nil {
+		return nil, err
 	}
 	return resp, nil
 }

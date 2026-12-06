@@ -253,6 +253,51 @@ func pick(cands []candidate) candidate {
 
 func trimURL(u string) string { return strings.TrimRight(u, "/") }
 
+// sameURL reports whether a and b name the same Metabase instance. It is the
+// one comparison used wherever a resolved URL is checked against the URL a
+// key or a project was configured with (the key pairing checks, the "does the
+// default project describe this host" check, the --project override note).
+//
+// A raw string compare is too strict for that: "https://A.example.com/" and
+// "https://a.example.com", or "https://a.example.com:443" and
+// "https://a.example.com", are one host, and treating them as two made a
+// coherent URL/key pair fail the pairing check. Compared instead: the scheme,
+// the hostname (both case-insensitively), the port with the scheme's default
+// filled in (443 for https, 80 for http), and the path without trailing
+// slashes. http vs https, another port and another path all stay different.
+//
+// A value that does not parse as an absolute URL falls back to the exact
+// (slash-trimmed) string compare, so nothing unparseable is ever called equal
+// to something else.
+func sameURL(a, b string) bool {
+	if trimURL(a) == trimURL(b) {
+		return true
+	}
+	ka, okA := urlKey(a)
+	kb, okB := urlKey(b)
+	return okA && okB && ka == kb
+}
+
+// urlKey is the normalised identity sameURL compares. ok is false when raw is
+// not an absolute URL with a host.
+func urlKey(raw string) (key [4]string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return key, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return [4]string{scheme, strings.ToLower(u.Hostname()), port, strings.TrimRight(u.EscapedPath(), "/")}, true
+}
+
 // describeSource renders a source label for a message: which flag or
 // environment variable, or the "project:<name>" label as is.
 func describeSource(source, envVar, flag string) string {
@@ -280,8 +325,11 @@ func describeSource(source, envVar, flag string) string {
 //
 // After resolution each key is checked against the URL its own source
 // defines (METABASE_URL for an environment key, the project's url for a
-// project key): if that differs from the URL actually chosen, resolution
-// fails with a *ConfigError instead of sending the key elsewhere. A key from
+// project key), compared as URLs, not strings (sameURL: host case, a default
+// port and a trailing slash do not make two hosts). A key is never sent to a
+// URL other than its own: for the API key a mismatch fails resolution with a
+// *ConfigError; a mismatched write key is left out with a note in
+// Credentials.Warnings, and writes fall back to the API key. A key from
 // --api-key is explicit and never checked; a key-only source (METABASE_API_KEY
 // with no METABASE_URL) may pair with a URL from anywhere.
 //
@@ -367,31 +415,32 @@ func LoadCredentials(urlFlag, apiKeyFlag, projectFlag string) (*Credentials, err
 	}
 	urlFrom := describeSource(u.source, EnvURL, "--url")
 
-	// Pairing check: API key.
-	if key.pairedURL != "" && trimURL(key.pairedURL) != creds.URL {
+	// Pairing check: API key. A hard failure — without a read key that
+	// belongs to this URL there is nothing to run with.
+	if key.pairedURL != "" && !sameURL(key.pairedURL, creds.URL) {
 		return nil, configErrorf(ReasonCredentialMismatch,
 			"refusing to send the API key from %s to %s (URL from %s): that key is configured for %s — pass --api-key explicitly for this URL, or use --project so URL and key come from one project",
 			describeSource(key.source, EnvAPIKey, "--api-key"), creds.URL, urlFrom, trimURL(key.pairedURL))
 	}
 
-	// Pairing check: write key. Same rule, with one difference: an explicit
-	// --api-key (the remedy the error names) settles which key this host
-	// gets, so a mismatched write key is then left out — writes fall back to
-	// the explicit key — rather than failing an invocation whose URL and key
-	// were both spelled out and which has no flag to override the write key.
+	// Pairing check: write key. Same rule — it is never sent to a URL it was
+	// not configured alongside — but a mismatch is not fatal. By this point
+	// the URL and the read key are a coherent pair, and the write key is an
+	// optional extra from another source (typically the default project's
+	// write_api_key while METABASE_URL + METABASE_API_KEY point at a second
+	// instance). Failing there broke every command, reads and `config show`
+	// included, over a key none of them would have used, with no flag to
+	// override it. So the mismatched write key is dropped with a note, and
+	// writes fall back to the read key, exactly as when no write key is
+	// configured at all.
 	if write.value != "" {
-		writeFrom := describeSource(write.source, EnvWriteAPIKey, "")
-		switch {
-		case write.pairedURL == "" || trimURL(write.pairedURL) == creds.URL:
+		if write.pairedURL == "" || sameURL(write.pairedURL, creds.URL) {
 			creds.WriteAPIKey, creds.WriteAPIKeySource = write.value, write.source
-		case key.source == SourceFlag:
+		} else {
 			creds.Warnings = append(creds.Warnings, fmt.Sprintf(
-				"write key from %s is configured for %s, not %s — not used; writes will use the --api-key key",
-				writeFrom, trimURL(write.pairedURL), creds.URL))
-		default:
-			return nil, configErrorf(ReasonCredentialMismatch,
-				"refusing to send the write API key from %s to %s (URL from %s): that key is configured for %s — pass --api-key explicitly for this URL, or use --project so URL and keys come from one project",
-				writeFrom, creds.URL, urlFrom, trimURL(write.pairedURL))
+				"write key from %s is configured for %s, not %s — not used; writes will use the API key from %s",
+				describeSource(write.source, EnvWriteAPIKey, ""), trimURL(write.pairedURL), creds.URL,
+				describeSource(key.source, EnvAPIKey, "--api-key")))
 		}
 	}
 
@@ -399,7 +448,7 @@ func LoadCredentials(urlFlag, apiKeyFlag, projectFlag string) (*Credentials, err
 		// Name only the variables whose value actually lost; an environment
 		// that merely repeats the project is not worth a note.
 		var ignored []string
-		if envURL != "" && urlFlag == "" && trimURL(envURL) != creds.URL {
+		if envURL != "" && urlFlag == "" && !sameURL(envURL, creds.URL) {
 			ignored = append(ignored, EnvURL)
 		}
 		if envKey != "" && apiKeyFlag == "" && envKey != creds.APIKey {
@@ -431,7 +480,7 @@ func LoadCredentials(urlFlag, apiKeyFlag, projectFlag string) (*Credentials, err
 	// either, so it is shadowed entirely and no note is needed). An explicit
 	// --project is the caller naming the unit, so its settings always apply.
 	settings := proj
-	if !explicit && proj != nil && proj.URL != "" && trimURL(proj.URL) != creds.URL {
+	if !explicit && proj != nil && proj.URL != "" && !sameURL(proj.URL, creds.URL) {
 		settings = nil
 	}
 

@@ -156,11 +156,33 @@ func TestLoadCredentials_Resolution(t *testing.T) {
 			want:    want{url: "https://other.example", key: "env-key", urlSrc: "flag", keySrc: "env", noWarn: true},
 		},
 		{
-			name:       "env url+key but default project's write key belongs elsewhere: pairing error",
-			config:     twoProjects,
-			env:        map[string]string{EnvURL: "https://other.example", EnvAPIKey: "env-key"},
+			// Was a hard credential_mismatch failure: every command — reads
+			// and `config show` included — failed over a write key none of
+			// them would have sent anywhere.
+			name:   "env url+key are a coherent pair: the default project's write key for another host is dropped, with a note",
+			config: twoProjects,
+			env:    map[string]string{EnvURL: "https://other.example", EnvAPIKey: "env-key"},
+			want: want{url: "https://other.example", key: "env-key", write: "",
+				urlSrc: "env", keySrc: "env", project: "production",
+				warn: []string{"write key", "project:production", "https://prod.example", "https://other.example", "not used", EnvAPIKey}},
+		},
+		{
+			name:    "--url flag + key-only env: the default project's write key for another host is dropped, with a note",
+			config:  twoProjects,
+			env:     map[string]string{EnvAPIKey: "env-key"},
+			urlFlag: "https://other.example",
+			want: want{url: "https://other.example", key: "env-key", write: "",
+				urlSrc: "flag", keySrc: "env", project: "production",
+				warn: []string{"write key", "project:production", "not used"}},
+		},
+		{
+			// The read-key check is still a hard failure, and comes first: a
+			// write key that would also have been dropped does not soften it.
+			name:       "--url flag + env key and write key paired with a different METABASE_URL: the read key still fails",
+			env:        map[string]string{EnvURL: "https://env.example", EnvAPIKey: "env-key", EnvWriteAPIKey: "env-write"},
+			urlFlag:    "https://other.example",
 			wantReason: ReasonCredentialMismatch,
-			errHas:     []string{"write API key", "project:production", "https://prod.example", "https://other.example"},
+			errHas:     []string{EnvAPIKey, "https://env.example", "https://other.example"},
 		},
 		{
 			name:   "env url+key+write key together shadow the default project entirely",

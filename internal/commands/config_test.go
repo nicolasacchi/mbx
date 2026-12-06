@@ -130,10 +130,10 @@ func TestAddProjectToConfig_RoundTrip(t *testing.T) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	isFirst, replaced := addProjectToConfig(cfg, "staging", config.Project{
+	isFirst, replaced, _ := addProjectToConfig(cfg, "staging", config.Project{
 		URL:    "https://metabase-staging.example.com",
 		APIKey: "mb_staging",
-	})
+	}, projectFlagsGiven{})
 	if !isFirst {
 		t.Error("the first project added must report isFirst=true")
 	}
@@ -160,7 +160,7 @@ func TestAddProjectToConfig_RoundTrip(t *testing.T) {
 	}
 
 	// A second, differently-named project must NOT steal the default.
-	isFirstSecond, replacedSecond := addProjectToConfig(reloaded, "prod2", config.Project{URL: "https://x", APIKey: "k"})
+	isFirstSecond, replacedSecond, _ := addProjectToConfig(reloaded, "prod2", config.Project{URL: "https://x", APIKey: "k"}, projectFlagsGiven{})
 	if isFirstSecond {
 		t.Error("the second project added must report isFirst=false")
 	}
@@ -179,17 +179,159 @@ func TestAddProjectToConfig_RoundTrip(t *testing.T) {
 func TestAddProjectToConfig_ReplacesExisting(t *testing.T) {
 	cfg := &config.Config{}
 
-	_, replaced := addProjectToConfig(cfg, "staging", config.Project{URL: "https://old.example.com", APIKey: "old-key"})
+	_, replaced, kept := addProjectToConfig(cfg, "staging", config.Project{URL: "https://old.example.com", APIKey: "old-key"}, projectFlagsGiven{})
 	if replaced {
 		t.Fatal("the first add of 'staging' must not report replaced=true")
 	}
+	if len(kept) != 0 {
+		t.Errorf("a brand-new project keeps nothing, got %v", kept)
+	}
 
-	_, replaced = addProjectToConfig(cfg, "staging", config.Project{URL: "https://new.example.com", APIKey: "new-key"})
+	_, replaced, kept = addProjectToConfig(cfg, "staging", config.Project{URL: "https://new.example.com", APIKey: "new-key"}, projectFlagsGiven{})
 	if !replaced {
 		t.Error("re-adding an existing project name must report replaced=true")
 	}
 	if got := cfg.Projects["staging"]; got.URL != "https://new.example.com" || got.APIKey != "new-key" {
 		t.Errorf("the second add must overwrite the entry, got %+v", got)
+	}
+	if len(kept) != 0 {
+		t.Errorf("the existing project had no write key / default_db to keep, got %v", kept)
+	}
+}
+
+// TestAddProjectToConfig_ReplaceKeepsWhatWasNotGiven pins the merge rule for
+// re-adding a project: url and api_key are always replaced; write_api_key and
+// default_db only when their flag was passed. Re-adding to rotate a key used
+// to reset default_db to 0 (queries silently moved to the built-in DB 2) and
+// drop the write key (writes went out with the read key).
+func TestAddProjectToConfig_ReplaceKeepsWhatWasNotGiven(t *testing.T) {
+	existing := config.Project{URL: "https://old.example", APIKey: "old-key", WriteAPIKey: "old-write", DefaultDB: 4}
+	cases := []struct {
+		name      string
+		proj      config.Project
+		given     projectFlagsGiven
+		wantWrite string
+		wantDB    int
+		wantKept  []string
+	}{
+		{"neither flag: both kept",
+			config.Project{URL: "https://new.example", APIKey: "new-key"}, projectFlagsGiven{},
+			"old-write", 4, []string{"write_api_key", "default_db"}},
+		{"--write-api-key only: default_db kept",
+			config.Project{URL: "https://new.example", APIKey: "new-key", WriteAPIKey: "new-write"}, projectFlagsGiven{WriteAPIKey: true},
+			"new-write", 4, []string{"default_db"}},
+		{"--default-db only: write key kept",
+			config.Project{URL: "https://new.example", APIKey: "new-key", DefaultDB: 9}, projectFlagsGiven{DefaultDB: true},
+			"old-write", 9, []string{"write_api_key"}},
+		{"both flags: both replaced",
+			config.Project{URL: "https://new.example", APIKey: "new-key", WriteAPIKey: "new-write", DefaultDB: 9}, projectFlagsGiven{WriteAPIKey: true, DefaultDB: true},
+			"new-write", 9, nil},
+		{"both flags given empty: both cleared",
+			config.Project{URL: "https://new.example", APIKey: "new-key"}, projectFlagsGiven{WriteAPIKey: true, DefaultDB: true},
+			"", 0, nil},
+	}
+	for _, tc := range cases {
+		cfg := &config.Config{DefaultProject: "p1", Projects: map[string]config.Project{"p1": existing}}
+		isFirst, replaced, kept := addProjectToConfig(cfg, "p1", tc.proj, tc.given)
+		if isFirst || !replaced {
+			t.Errorf("%s: isFirst=%v replaced=%v, want false/true", tc.name, isFirst, replaced)
+		}
+		got := cfg.Projects["p1"]
+		if got.URL != "https://new.example" || got.APIKey != "new-key" {
+			t.Errorf("%s: url/api_key must always be replaced, got %+v", tc.name, got)
+		}
+		if got.WriteAPIKey != tc.wantWrite || got.DefaultDB != tc.wantDB {
+			t.Errorf("%s: write_api_key=%q default_db=%d, want %q / %d", tc.name, got.WriteAPIKey, got.DefaultDB, tc.wantWrite, tc.wantDB)
+		}
+		if !reflect.DeepEqual(kept, tc.wantKept) {
+			t.Errorf("%s: kept = %v, want %v", tc.name, kept, tc.wantKept)
+		}
+	}
+}
+
+// TestConfigAdd_ReplaceEndToEnd drives `mbx config add` on an existing project
+// through the real flag parsing (the merge depends on which flags were
+// actually passed): rotating the key keeps default_db and the write key, the
+// --dry-run preview shows what would really be written, and passing the flags
+// replaces — or clears — them.
+func TestConfigAdd_ReplaceEndToEnd(t *testing.T) {
+	isolateConfigEnv(t)
+	const seeded = `default_project = "p1"
+
+[projects.p1]
+url = "https://old.example"
+api_key = "old-key-0123456789"
+write_api_key = "old-write-0123456789"
+default_db = 4
+`
+	writeRawConfig(t, seeded)
+	path, _ := config.Path()
+	load := func() config.Project {
+		t.Helper()
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Projects["p1"]
+	}
+
+	// --dry-run: the preview is the merged project, and nothing is written.
+	stdout, stderr, err := executeMbx(t, "config", "add", "p1", "--url", "https://new.example", "--api-key", "new-key-0123456789", "--dry-run")
+	if err != nil {
+		t.Fatalf("config add --dry-run: %v\n%s", err, stderr)
+	}
+	if got := gjson.Get(stdout, "default_db").Int(); got != 4 {
+		t.Errorf("preview default_db = %d, want the kept 4:\n%s", got, stdout)
+	}
+	if got := gjson.Get(stdout, "write_api_key").String(); got != redact("old-write-0123456789") {
+		t.Errorf("preview write_api_key = %q, want the kept key, redacted:\n%s", got, stdout)
+	}
+	if got := gjson.Get(stdout, "kept").Raw; got == "" || !strings.Contains(got, "write_api_key") || !strings.Contains(got, "default_db") {
+		t.Errorf("preview should list the kept fields, got %q:\n%s", got, stdout)
+	}
+	if got := gjson.Get(stdout, "url").String(); got != "https://new.example" {
+		t.Errorf("preview url = %q", got)
+	}
+	if strings.Contains(stdout+stderr, "old-write-0123456789") || strings.Contains(stdout+stderr, "new-key-0123456789") {
+		t.Errorf("the preview must redact keys:\n%s\n%s", stdout, stderr)
+	}
+	if after, _ := os.ReadFile(path); string(after) != seeded {
+		t.Errorf("--dry-run modified the config file:\n%s", after)
+	}
+
+	// Rotate the key: url + api_key replaced, the rest kept, and said so.
+	_, stderr, err = executeMbx(t, "config", "add", "p1", "--url", "https://new.example", "--api-key", "new-key-0123456789")
+	if err != nil {
+		t.Fatalf("config add: %v\n%s", err, stderr)
+	}
+	if got := load(); got.URL != "https://new.example" || got.APIKey != "new-key-0123456789" ||
+		got.WriteAPIKey != "old-write-0123456789" || got.DefaultDB != 4 {
+		t.Errorf("re-adding without --write-api-key/--default-db must keep them, got %+v", got)
+	}
+	if !strings.Contains(stderr, "replaced") || !strings.Contains(stderr, "kept its write_api_key and default_db") {
+		t.Errorf("expected a message naming what was kept, got %q", stderr)
+	}
+
+	// Passing the flags replaces them.
+	_, stderr, err = executeMbx(t, "config", "add", "p1", "--url", "https://new.example", "--api-key", "new-key-0123456789",
+		"--write-api-key", "new-write-0123456789", "--default-db", "9")
+	if err != nil {
+		t.Fatalf("config add: %v\n%s", err, stderr)
+	}
+	if got := load(); got.WriteAPIKey != "new-write-0123456789" || got.DefaultDB != 9 {
+		t.Errorf("explicit --write-api-key/--default-db must replace, got %+v", got)
+	}
+	if strings.Contains(stderr, "kept") {
+		t.Errorf("nothing was kept, but the message says so: %q", stderr)
+	}
+
+	// ...and passing them empty clears them — the only way to do so.
+	if _, stderr, err = executeMbx(t, "config", "add", "p1", "--url", "https://new.example", "--api-key", "new-key-0123456789",
+		"--write-api-key", "", "--default-db", "0"); err != nil {
+		t.Fatalf("config add: %v\n%s", err, stderr)
+	}
+	if got := load(); got.WriteAPIKey != "" || got.DefaultDB != 0 {
+		t.Errorf("explicit empty --write-api-key / --default-db 0 must clear, got %+v", got)
 	}
 }
 
@@ -536,9 +678,11 @@ func TestConfigAdd_DryRunWritesNothing(t *testing.T) {
 }
 
 // TestConfigAdd_ReplaceKeepsProfile pins that re-adding an existing project
-// only replaces url / keys / default_db: the hand-written instance profile
+// only replaces what the invocation spells out — url and api_key here, since
+// --write-api-key / --default-db are not passed (RunE is called directly, so
+// neither flag is marked as changed): the hand-written instance profile
 // (which `config add` has no flags for) used to be wiped with the rest of
-// the block.
+// the block, and write_api_key / default_db used to be reset to "" / 0.
 func TestConfigAdd_ReplaceKeepsProfile(t *testing.T) {
 	isolateConfigEnv(t)
 	writeRawConfig(t, `default_project = "production"
@@ -588,8 +732,11 @@ audit_db = 12
 		t.Fatal(err)
 	}
 	got, old := after.Projects["production"], before.Projects["production"]
-	if got.URL != "https://new.example" || got.APIKey != "new-key" || got.WriteAPIKey != "" || got.DefaultDB != 0 {
-		t.Errorf("url/keys/default_db must be replaced by the new invocation, got %+v", got)
+	if got.URL != "https://new.example" || got.APIKey != "new-key" {
+		t.Errorf("url/api_key must be replaced by the new invocation, got %+v", got)
+	}
+	if got.WriteAPIKey != "old-write" || got.DefaultDB != 4 {
+		t.Errorf("write_api_key/default_db must survive a re-add that does not pass their flags, got %+v", got)
 	}
 	if got.AuditDB != 69 || !reflect.DeepEqual(got.DBAliases, old.DBAliases) ||
 		!reflect.DeepEqual(got.Gotchas, old.Gotchas) || !reflect.DeepEqual(got.AliasSeeds, old.AliasSeeds) {

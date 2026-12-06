@@ -69,8 +69,10 @@ func Execute() error {
 // cobra reports a bad invocation — an unknown or malformed flag, the wrong
 // number of positional arguments, an unknown command — as a plain error,
 // which used to exit 1 with kind "client_error", indistinguishable from a
-// runtime failure. These three hooks turn them into *validationError (kind
-// "validation", exit 3) while keeping cobra's message.
+// runtime failure. These hooks turn them into *validationError (kind
+// "validation", exit 3) while keeping cobra's message. An unknown subcommand
+// of a command group (`mbx cards bogus`) was worse — cobra reports no error
+// for it at all — and is handled by rejectUnknownSubcommand.
 
 var typeUsageErrorsOnce sync.Once
 
@@ -90,11 +92,27 @@ func asUsageError(err error) error {
 // typeUsageErrors walks the command tree once (Execute calls it before the
 // first run, after every init() has attached its subcommands) and wraps each
 // command's positional-argument validator. Flag-parse errors are typed by
-// the root's flag error func, which every subcommand inherits.
+// the root's flag error func, which every subcommand inherits. Command groups
+// additionally get rejectUnknownSubcommand.
 func typeUsageErrors(cmd *cobra.Command) {
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return asUsageError(err) })
+	// cobra adds its `completion` group lazily, inside Execute — after this
+	// walk. Adding it now (idempotent: cobra skips it when it already exists)
+	// lets the walk cover it like every other group.
+	cmd.InitDefaultCompletionCmd()
+	// rejectUnknownSubcommand makes the groups runnable, and cobra's usage
+	// text opens with a "mbx cards [flags]" line for a runnable command. A
+	// group is only runnable to print its help, so keep its usage as it was
+	// ("mbx cards [command]" alone): show that line for commands without
+	// subcommands only. One template for the whole tree — subcommands inherit
+	// it, and for them the condition is what it always was.
+	cmd.SetUsageTemplate(strings.Replace(cmd.UsageTemplate(),
+		"{{if .Runnable}}", "{{if and .Runnable (not .HasSubCommands)}}", 1))
 	var wrap func(c *cobra.Command)
 	wrap = func(c *cobra.Command) {
+		if c.HasParent() && c.HasSubCommands() && !c.Runnable() {
+			rejectUnknownSubcommand(c)
+		}
 		if validate := c.Args; validate != nil {
 			c.Args = func(cc *cobra.Command, args []string) error {
 				return asUsageError(validate(cc, args))
@@ -105,6 +123,57 @@ func typeUsageErrors(cmd *cobra.Command) {
 		}
 	}
 	wrap(cmd)
+}
+
+// rejectUnknownSubcommand makes a command group (`mbx cards`, `mbx config`, …
+// — a command that only exists to hold subcommands) fail on a subcommand it
+// does not have.
+//
+// cobra only checks subcommand names at the root: `mbx bogus` is an "unknown
+// command" error, but `mbx cards bogus` resolves to the non-runnable `cards`
+// group with a stray argument, for which cobra prints the group's help and
+// returns nil — exit 0. A typo'd subcommand in a script or an agent loop
+// (`mbx cards exec 53`) therefore looked like a success that printed nothing
+// useful. cobra bails out with that help before it validates arguments, so
+// the group has to be runnable for a validator to be consulted at all:
+//
+//   - Args rejects any positional argument with a validation error (exit 3)
+//     naming the unknown subcommand and listing the real ones.
+//   - RunE prints the group's help — what `mbx cards` with no subcommand has
+//     always done, still exit 0. (`mbx cards bogus --help` also still prints
+//     help: cobra handles --help before arguments.)
+//
+// Applied from typeUsageErrors' tree walk rather than per command file, so a
+// group added later is covered without anyone remembering to opt in.
+func rejectUnknownSubcommand(group *cobra.Command) {
+	group.Args = func(c *cobra.Command, args []string) error {
+		if len(args) == 0 {
+			return nil
+		}
+		return unknownSubcommandError(c, args[0])
+	}
+	group.RunE = func(c *cobra.Command, _ []string) error { return c.Help() }
+}
+
+// unknownSubcommandError is the validation error for `mbx <group> <name>`
+// where the group has no subcommand <name>. One line (it also becomes the
+// envelope message), opening like cobra's own root-level wording.
+func unknownSubcommandError(group *cobra.Command, name string) error {
+	var available []string
+	for _, sub := range group.Commands() {
+		if sub.IsAvailableCommand() {
+			available = append(available, sub.Name())
+		}
+	}
+	if group.SuggestionsMinimumDistance <= 0 {
+		group.SuggestionsMinimumDistance = 2 // cobra's own default for "did you mean"
+	}
+	didYouMean := ""
+	if s := group.SuggestionsFor(name); len(s) > 0 {
+		didYouMean = fmt.Sprintf(" — did you mean %q?", s[0])
+	}
+	return validationErrorf("unknown command %q for %q%s (available: %s; see '%s --help')",
+		name, group.CommandPath(), didYouMean, strings.Join(available, ", "), group.CommandPath())
 }
 
 // typedUnknownCommand types cobra's `unknown command "x" for "mbx"` error.
