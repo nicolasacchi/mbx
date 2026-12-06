@@ -87,15 +87,31 @@ resolution. Useful when you already know the card id — most commonly to
 recover from 'mbx cards create --alias' succeeding at the card POST but
 failing to save the alias: the card already exists in Metabase at that
 point, so re-running 'cards create' would create a duplicate; this command
-registers the alias for the card that's already there.`,
+registers the alias for the card that's already there.
+
+--dry-run prints the alias -> card id mapping and the file it would be
+written to, and leaves the file untouched.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if aliasesSetCardID <= 0 {
-			return fmt.Errorf("--card-id is required and must be a positive integer")
+			return &validationError{msg: "--card-id is required and must be a positive integer"}
 		}
 		store, err := aliases.Load()
 		if err != nil {
 			return err
+		}
+		path, _ := aliases.Path()
+		// --dry-run covers local writes too, not just HTTP ones: this
+		// command makes no request, so the client-level dry-run guard never
+		// sees it — the aliases.toml write has to be skipped here.
+		if dryRunFlag {
+			replacing := ""
+			if prev, ok := store.Find(args[0]); ok {
+				replacing = fmt.Sprintf(" (replacing its current target, card %d)", prev.CardID)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "--dry-run: would write %s — alias %q -> card %d%s, no changes made\n",
+				path, args[0], aliasesSetCardID, replacing)
+			return nil
 		}
 		store.Set(aliases.Alias{
 			Alias:      args[0],
@@ -107,7 +123,6 @@ registers the alias for the card that's already there.`,
 		if err := aliases.Save(store); err != nil {
 			return err
 		}
-		path, _ := aliases.Path()
 		fmt.Fprintf(os.Stderr, "wrote %s — alias %q -> card %d\n", path, args[0], aliasesSetCardID)
 		return nil
 	},
@@ -122,7 +137,10 @@ Metabase /api/search?models=card endpoint. Writes the result to
 ~/.config/mbx/aliases.toml.
 
 Aliases not found in search are skipped with a stderr warning. Existing aliases
-not in the seed list are preserved (you can hand-edit aliases.toml to add more).`,
+not in the seed list are preserved (you can hand-edit aliases.toml to add more).
+
+--dry-run still runs the (read-only) searches and prints what each alias
+would resolve to, but leaves aliases.toml untouched.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		c, _, err := getClient()
 		if err != nil {
@@ -152,8 +170,19 @@ not in the seed list are preserved (you can hand-edit aliases.toml to add more).
 					skipped++
 					return nil
 				}
-				store.Set(a)
 				updated++
+				if dryRunFlag {
+					// Preview only: the store is never saved under
+					// --dry-run, so don't touch it either.
+					current := " (new alias)"
+					if prev, ok := store.Find(a.Alias); ok {
+						current = fmt.Sprintf(" (currently card %d)", prev.CardID)
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "--dry-run: would set alias %q → card %d (DB %d) %q%s\n",
+						a.Alias, a.CardID, a.DatabaseID, a.Name, current)
+					return nil
+				}
+				store.Set(a)
 				fmt.Fprintf(os.Stderr, "aliases sync: %-22s → card %d (DB %d) %q\n",
 					a.Alias, a.CardID, a.DatabaseID, a.Name)
 				return nil
@@ -161,11 +190,19 @@ not in the seed list are preserved (you can hand-edit aliases.toml to add more).
 		}
 		_ = g.Wait()
 
+		path, _ := aliases.Path()
+		// --dry-run covers local writes too: the searches above are
+		// read-only GETs (the client lets those through), but the
+		// aliases.toml write is not an HTTP request, so the client-level
+		// dry-run guard can't stop it — skip it here.
+		if dryRunFlag {
+			fmt.Fprintf(cmd.OutOrStdout(), "--dry-run: would write %s — %d updated, %d skipped, no changes made\n", path, updated, skipped)
+			return nil
+		}
 		store.UpdatedAt = now
 		if err := aliases.Save(store); err != nil {
 			return err
 		}
-		path, _ := aliases.Path()
 		fmt.Fprintf(os.Stderr, "wrote %s — %d updated, %d skipped\n", path, updated, skipped)
 		return nil
 	},

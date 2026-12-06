@@ -2,7 +2,6 @@ package output
 
 import (
 	"fmt"
-	"strconv"
 	"time"
 )
 
@@ -47,21 +46,3 @@ func Truncate(n int) FormatFunc {
 		return s[:n-1] + "…"
 	}
 }
-
-func toInt64(v any) (int64, bool) {
-	switch x := v.(type) {
-	case int64:
-		return x, true
-	case int:
-		return int64(x), true
-	case float64:
-		return int64(x), true
-	case string:
-		if n, err := strconv.ParseInt(x, 10, 64); err == nil {
-			return n, true
-		}
-	}
-	return 0, false
-}
-
-var _ = toInt64

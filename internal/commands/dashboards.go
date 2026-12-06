@@ -190,6 +190,14 @@ var (
 // never decode/re-encode them, which would silently drop fields Metabase
 // sent like parameter_mappings/series/action_id), append exactly one new
 // dashcard, then PUT the whole thing back.
+//
+// The GET -> PUT sequence has no server-side locking, so two extra checks
+// bracket the PUT: a second GET immediately before it (abort, no PUT, if the
+// dashboard's structural fingerprint moved since the first GET — see
+// dashboardFingerprint), and a post-write check that every pre-existing
+// dashcard id is still in the PUT response (see missingDashcardIDs). They
+// narrow the lost-update window and detect a loss; they don't make the
+// write atomic.
 var dashboardsAddCardCmd = &cobra.Command{
 	Use:   "add-card <dashboard> <card>",
 	Short: "Attach a card to a dashboard (requires --yes)",
@@ -205,15 +213,24 @@ one new entry.
 <dashboard> is a numeric dashboard id. <card> accepts a numeric card id or a
 local alias (see 'mbx aliases list').
 
-Without --row, the new card is placed below every existing card on its tab
-(row = max(existing row + size_y), 0 for an empty dashboard). --dry-run
-performs the GET (needed to compute the accurate preview) but skips the PUT.
+The new card goes on the tab named by --tab, or on the first tab if the
+dashboard has tabs and --tab isn't given. Without --row it is placed below
+every existing card on that tab (row = max(existing row + size_y) over that
+tab's cards only, 0 for an empty tab; over all cards when the dashboard has
+no tabs). --dry-run performs the GET (needed to compute the accurate
+preview) but skips the PUT.
 
-The read-modify-write is NOT atomic: a concurrent add-card run, or a human
-editing the dashboard in the Metabase UI, between this command's GET and PUT
-gets silently overwritten by this command's PUT (last write wins, per
-Metabase's normal PUT semantics). Don't run concurrent add-cards against the
-same dashboard.
+The read-modify-write is NOT atomic. To keep the window small, the command
+reads the dashboard a second time immediately before the PUT and aborts
+without writing anything if its cards or tabs changed since the first read
+(compared by dashcard id/card/position/size/tab and by tab ids — not by view
+counters or timestamps); re-run in that case. After the PUT it checks that
+every card that was on the dashboard before is still in the response, and
+fails, listing the missing dashcard ids, if one is gone: 'mbx dashboards
+revisions <dashboard>' shows the history to recover from. A change that
+lands in the short interval between the second read and the PUT is still
+overwritten (last write wins, per Metabase's normal PUT semantics), so don't
+run concurrent add-cards against the same dashboard.
 
 Requires --yes (or --confirm / MBX_CONFIRM=1). Uses MBX_WRITE_API_KEY if
 set, otherwise falls back to METABASE_API_KEY.`,
@@ -283,9 +300,31 @@ set, otherwise falls back to METABASE_API_KEY.`,
 			}
 		}
 
+		// Resolve the target tab BEFORE computing the row: auto-placement is
+		// per tab ("below every existing card on its tab"), so it has to
+		// know which tab the new card lands on.
+		var targetTab int64
+		hasTargetTab := false
+		switch {
+		case len(tabIDs) > 0 && cmd.Flags().Changed("tab"):
+			for _, id := range tabIDs {
+				if id == int64(addCardTabFlag) {
+					targetTab, hasTargetTab = id, true
+					break
+				}
+			}
+			if !hasTargetTab {
+				return fmt.Errorf("--tab %d not found on dashboard %d (existing tab ids: %v)", addCardTabFlag, dashID, tabIDs)
+			}
+		case len(tabIDs) > 0:
+			targetTab, hasTargetTab = tabIDs[0], true
+		case cmd.Flags().Changed("tab"):
+			return fmt.Errorf("--tab %d given but dashboard %d has no tabs", addCardTabFlag, dashID)
+		}
+
 		row := addCardRowFlag
 		if !cmd.Flags().Changed("row") {
-			row = autoPlacementRow(existing)
+			row = autoPlacementRow(existing, hasTargetTab, targetTab)
 		}
 
 		newDashcard := map[string]any{
@@ -298,23 +337,8 @@ set, otherwise falls back to METABASE_API_KEY.`,
 			"parameter_mappings": []any{},
 			"series":             []any{},
 		}
-		switch {
-		case len(tabIDs) > 0 && cmd.Flags().Changed("tab"):
-			found := false
-			for _, id := range tabIDs {
-				if id == int64(addCardTabFlag) {
-					newDashcard["dashboard_tab_id"] = id
-					found = true
-					break
-				}
-			}
-			if !found {
-				return fmt.Errorf("--tab %d not found on dashboard %d (existing tab ids: %v)", addCardTabFlag, dashID, tabIDs)
-			}
-		case len(tabIDs) > 0:
-			newDashcard["dashboard_tab_id"] = tabIDs[0]
-		case cmd.Flags().Changed("tab"):
-			return fmt.Errorf("--tab %d given but dashboard %d has no tabs", addCardTabFlag, dashID)
+		if hasTargetTab {
+			newDashcard["dashboard_tab_id"] = targetTab
 		}
 
 		newDashcardJSON, err := json.Marshal(newDashcard)
@@ -343,9 +367,43 @@ set, otherwise falls back to METABASE_API_KEY.`,
 			return err
 		}
 
+		// Second read, immediately before the write: the PUT body above was
+		// built from the first GET, so anything that changed on the
+		// dashboard since then (a concurrent add-card, someone editing in
+		// the Metabase UI) would be overwritten by it. Compare a structural
+		// fingerprint — NOT the raw bytes, whose embedded card objects carry
+		// view counters/timestamps that move when someone merely opens the
+		// dashboard — and abort with no PUT on any difference. A failed
+		// second GET, or one without a dashcards array, aborts too. The PUT
+		// body itself still comes from the first GET, untouched.
+		recheck, err := c.Get(ctxBg(), fmt.Sprintf("/api/dashboard/%d", dashID), nil)
+		if err != nil {
+			return fmt.Errorf("re-read dashboard %d before write (aborting, nothing was written): %w", dashID, err)
+		}
+		before, _ := dashboardFingerprint(resp)
+		after, ok := dashboardFingerprint(recheck)
+		if !ok {
+			return fmt.Errorf("re-read of dashboard %d before write has no \"dashcards\" array — aborting, nothing was written", dashID)
+		}
+		if before != after {
+			return fmt.Errorf("dashboard %d changed between read and write — nothing was written; re-run", dashID)
+		}
+
 		putResp, err := c.PutWrite(ctxBg(), fmt.Sprintf("/api/dashboard/%d", dashID), putBody)
 		if err != nil {
 			return err
+		}
+
+		// Post-write check: when the response carries the resulting
+		// dashcards, every id that existed before must still be there. One
+		// that isn't means this PUT (racing an edit inside the remaining
+		// window, or a server that treated the body differently than
+		// expected) removed a card — not a success, even though the PUT
+		// returned 2xx. A response without a dashcards array can't be
+		// checked and keeps the previous behaviour.
+		if missing := missingDashcardIDs(putResp, existing); len(missing) > 0 {
+			return fmt.Errorf("PUT /api/dashboard/%d was accepted, but %d dashcard(s) that were on the dashboard before the write are missing from the response (dashcard ids: %v) — cards may have been removed; do not re-run add-card, recover from the dashboard's revision history: mbx dashboards revisions %d",
+				dashID, len(missing), missing, dashID)
 		}
 
 		newDashcardID := findNewDashcardID(putResp, cardID, existingIDs)
@@ -374,16 +432,80 @@ set, otherwise falls back to METABASE_API_KEY.`,
 
 // autoPlacementRow computes the default row for a new dashcard when --row
 // isn't given: the first free row below every existing dashcard on the
-// (implicitly first) tab, i.e. max(row + size_y) over existing dashcards.
-// 0 for an empty dashboard.
-func autoPlacementRow(existing []gjson.Result) int {
+// target tab, i.e. max(row + size_y) over the dashcards whose
+// dashboard_tab_id is tab. Rows are per tab in Metabase's grid, so a tall
+// card on another tab must not push the new one down. With onTab false (a
+// dashboard without tabs) every dashcard counts. 0 for an empty tab or
+// dashboard.
+func autoPlacementRow(existing []gjson.Result, onTab bool, tab int64) int {
 	max := 0
 	for _, dc := range existing {
+		if onTab {
+			// A null/absent dashboard_tab_id is not "tab 0": such a
+			// dashcard is on no tab and never counts toward one.
+			tabID := dc.Get("dashboard_tab_id")
+			if tabID.Type != gjson.Number || tabID.Int() != tab {
+				continue
+			}
+		}
 		if bottom := int(dc.Get("row").Int()) + int(dc.Get("size_y").Int()); bottom > max {
 			max = bottom
 		}
 	}
 	return max
+}
+
+// dashboardFingerprint reduces a GET /api/dashboard/:id response to the
+// parts add-card's PUT would clobber if they changed underneath it: the
+// ordered dashcards as (id, card_id, row, col, size_x, size_y,
+// dashboard_tab_id) and the ordered tab ids. Everything else — notably the
+// embedded card objects, whose view counters and last-used timestamps
+// change when someone merely opens the dashboard — is deliberately left
+// out, so two reads of an untouched dashboard always compare equal. Values
+// are taken as their raw JSON tokens, so null, 0 and absent stay distinct.
+// ok is false when the response has no dashcards array at all.
+func dashboardFingerprint(resp []byte) (fp string, ok bool) {
+	dashcards := gjson.GetBytes(resp, "dashcards")
+	if !dashcards.IsArray() {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteString("dashcards:")
+	for _, dc := range dashcards.Array() {
+		b.WriteByte('(')
+		for _, key := range []string{"id", "card_id", "row", "col", "size_x", "size_y", "dashboard_tab_id"} {
+			b.WriteString(dc.Get(key).Raw)
+			b.WriteByte(',')
+		}
+		b.WriteByte(')')
+	}
+	b.WriteString(";tabs:")
+	for _, t := range gjson.GetBytes(resp, "tabs").Array() {
+		b.WriteString(t.Get("id").Raw)
+		b.WriteByte(',')
+	}
+	return b.String(), true
+}
+
+// missingDashcardIDs returns the ids of the pre-write dashcards that are
+// absent from a PUT response's dashcards array, in their original order.
+// nil when the response has no dashcards array (nothing to check against).
+func missingDashcardIDs(putResp []byte, existing []gjson.Result) []int64 {
+	after := gjson.GetBytes(putResp, "dashcards")
+	if !after.IsArray() {
+		return nil
+	}
+	present := make(map[int64]bool)
+	for _, dc := range after.Array() {
+		present[dc.Get("id").Int()] = true
+	}
+	var missing []int64
+	for _, dc := range existing {
+		if id := dc.Get("id").Int(); !present[id] {
+			missing = append(missing, id)
+		}
+	}
+	return missing
 }
 
 // findNewDashcardID locates the server-assigned id of the just-attached
@@ -511,7 +633,7 @@ func init() {
 	dashboardsCreateCmd.Flags().StringVar(&dashboardCreateDescription, "description", "", "Optional description")
 	dashboardsCreateCmd.Flags().IntVar(&dashboardCreateCollection, "collection-id", 0, "Optional parent collection ID")
 
-	dashboardsAddCardCmd.Flags().IntVar(&addCardRowFlag, "row", 0, "Row position (default: auto-placed below existing cards)")
+	dashboardsAddCardCmd.Flags().IntVar(&addCardRowFlag, "row", 0, "Row position (default: auto-placed below the existing cards on the target tab)")
 	dashboardsAddCardCmd.Flags().IntVar(&addCardColFlag, "col", 0, "Column position")
 	dashboardsAddCardCmd.Flags().IntVar(&addCardSizeXFlag, "size-x", 4, "Card width in grid units")
 	dashboardsAddCardCmd.Flags().IntVar(&addCardSizeYFlag, "size-y", 4, "Card height in grid units")

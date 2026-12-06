@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -101,12 +102,7 @@ func (s *Store) All() []Alias {
 	for k := range s.Aliases {
 		keys = append(keys, k)
 	}
-	// simple insertion sort — alias counts are small
-	for i := 1; i < len(keys); i++ {
-		for j := i; j > 0 && keys[j-1] > keys[j]; j-- {
-			keys[j-1], keys[j] = keys[j], keys[j-1]
-		}
-	}
+	sort.Strings(keys)
 	out := make([]Alias, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, s.Aliases[k])

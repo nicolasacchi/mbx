@@ -5,8 +5,12 @@ package commands
 // MUST read-modify-write. These tests pin the GET-before-PUT sequence, that
 // every pre-existing dashcard survives byte-for-byte (including "exotic"
 // fields like action_id/parameter_mappings a naive decode/re-encode would
-// drop), tabs passthrough, the auto-placement formula, and every abort path
-// (missing dashcards key, 404, bad --tab) never reaching the PUT.
+// drop), tabs passthrough, the auto-placement formula (per target tab), and
+// every abort path (missing dashcards key, 404, bad --tab) never reaching
+// the PUT. They also pin the two checks that bracket the PUT: the re-read
+// immediately before it (a structural change since the first GET aborts
+// with zero PUTs; a change in volatile embedded-card fields does not) and
+// the post-write check that no pre-existing dashcard id went missing.
 //
 // W12 — `mbx dashboards subscriptions`, read-only against GET /api/pulse.
 
@@ -125,8 +129,10 @@ func TestDashboardsAddCard_GetThenPut_PreservesExoticFieldsAndAppendsOne(t *test
 		t.Fatalf("RunE: %v", err)
 	}
 
-	if len(*calls) != 2 || (*calls)[0] != "GET /api/dashboard/42" || (*calls)[1] != "PUT /api/dashboard/42" {
-		t.Fatalf("expected GET then PUT to /api/dashboard/42, got: %v", *calls)
+	// GET (read), GET (re-read immediately before the write), PUT.
+	want := []string{"GET /api/dashboard/42", "GET /api/dashboard/42", "PUT /api/dashboard/42"}
+	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+		t.Fatalf("expected GET, GET, PUT to /api/dashboard/42, got: %v", *calls)
 	}
 
 	body := *putBody
@@ -418,6 +424,359 @@ func TestDashboardsAddCard_DryRun_DoesGetButNotPut(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected dry-run preview to contain %q, got: %q", want, out)
 		}
+	}
+}
+
+// newScriptedDashboardServer serves GET /api/dashboard/42 from gets, one
+// entry per GET in order (the last entry repeats once the script runs out),
+// and answers the PUT with putResp(request body). A gets entry of "404"
+// makes that GET fail. Lets a test show the command a dashboard that differs
+// between its first read and its re-read, or a PUT response of its choosing.
+func newScriptedDashboardServer(t *testing.T, gets []string, putResp func(body []byte) string) (*httptest.Server, *[]string, *[]byte) {
+	t.Helper()
+	var calls []string
+	var putBody []byte
+	getN := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/dashboard/42":
+			i := getN
+			if i >= len(gets) {
+				i = len(gets) - 1
+			}
+			getN++
+			if gets[i] == "404" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(gets[i]))
+		case r.Method == http.MethodPut && r.URL.Path == "/api/dashboard/42":
+			buf, _ := io.ReadAll(r.Body)
+			putBody = buf
+			_, _ = w.Write([]byte(putResp(buf)))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls, &putBody
+}
+
+// echoPutResponse is the well-behaved PUT response: every dashcard from the
+// request body, with the id:-1 placeholder given a server-assigned id.
+func echoPutResponse(body []byte) string {
+	out := []any{}
+	for _, dc := range gjson.GetBytes(body, "dashcards").Array() {
+		var m map[string]any
+		_ = json.Unmarshal([]byte(dc.Raw), &m)
+		if dc.Get("id").Int() == -1 {
+			m["id"] = 999
+		}
+		out = append(out, m)
+	}
+	b, _ := json.Marshal(map[string]any{"id": 42, "dashcards": out})
+	return string(b)
+}
+
+func countPuts(calls []string) int {
+	n := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, "PUT") {
+			n++
+		}
+	}
+	return n
+}
+
+// Tab 1's lowest card ends at row 4; tab 2's at row 12 (5+7).
+const twoTabDashcards = `[
+  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1},
+  {"id":11,"card_id":101,"row":0,"col":0,"size_x":4,"size_y":5,"dashboard_tab_id":2},
+  {"id":12,"card_id":102,"row":5,"col":0,"size_x":4,"size_y":7,"dashboard_tab_id":2}
+]`
+
+const threeTabs = `[{"id":1,"name":"Tab 1"},{"id":2,"name":"Tab 2"},{"id":3,"name":"Tab 3"}]`
+
+// TestDashboardsAddCard_AutoPlacement_PerTab pins that auto-placement only
+// looks at the dashcards on the new card's own tab: rows are per tab, so a
+// tall stack of cards on another tab must not push the new card down. The
+// default (first) tab case is the one the old whole-dashboard max got wrong
+// — it placed the card at row 12 on a tab whose content ends at row 4.
+func TestDashboardsAddCard_AutoPlacement_PerTab(t *testing.T) {
+	cases := []struct {
+		name    string
+		tab     string // "" = --tab not given
+		wantTab int64
+		wantRow int64
+	}{
+		{"default is the first tab", "", 1, 4},
+		{"explicit second tab", "2", 2, 12},
+		{"explicit empty tab", "3", 3, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAddCardFlags(t)
+			srv, _, putBody := newDashboardServer(t, twoTabDashcards, threeTabs)
+
+			origURL, origKey := urlFlag, apiKeyFlag
+			urlFlag, apiKeyFlag = srv.URL, "test-key"
+			defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
+
+			yesFlag = true
+			addCardSizeXFlag, addCardSizeYFlag = 4, 4
+			if tc.tab != "" {
+				if err := dashboardsAddCardCmd.Flags().Set("tab", tc.tab); err != nil {
+					t.Fatalf("Flags().Set(tab): %v", err)
+				}
+			}
+			captureStdout(t)
+
+			if err := dashboardsAddCardCmd.RunE(dashboardsAddCardCmd, []string{"42", "103"}); err != nil {
+				t.Fatalf("RunE: %v", err)
+			}
+			newDC := gjson.GetBytes(*putBody, `dashcards.#(id=-1)`)
+			if !newDC.Exists() {
+				t.Fatalf("new dashcard (id=-1) missing from PUT body: %s", *putBody)
+			}
+			if got := newDC.Get("dashboard_tab_id").Int(); got != tc.wantTab {
+				t.Errorf("dashboard_tab_id = %d, want %d", got, tc.wantTab)
+			}
+			if got := newDC.Get("row").Int(); got != tc.wantRow {
+				t.Errorf("auto-placed row = %d, want %d (max(row+size_y) over tab %d only)", got, tc.wantRow, tc.wantTab)
+			}
+			if n := len(gjson.GetBytes(*putBody, "dashcards").Array()); n != 4 {
+				t.Errorf("PUT body has %d dashcards, want 4 (3 existing across all tabs + 1 new)", n)
+			}
+		})
+	}
+}
+
+// TestDashboardsAddCard_ChangedBetweenReadAndWrite_NoPut pins the re-read
+// immediately before the write: if the dashboard's dashcards or tabs are
+// structurally different from the first GET — someone added, moved or
+// removed a card, or added a tab, in between — the PUT body built from the
+// first GET would overwrite that change, so the command must abort with
+// zero PUTs.
+func TestDashboardsAddCard_ChangedBetweenReadAndWrite_NoPut(t *testing.T) {
+	const first = `{"id":42,"dashcards":[
+	  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1},
+	  {"id":11,"card_id":101,"row":4,"col":0,"size_x":4,"size_y":6,"dashboard_tab_id":1}
+	],"tabs":[{"id":1,"name":"Tab 1"}]}`
+	cases := []struct {
+		name   string
+		second string
+	}{
+		{"card added concurrently", `{"id":42,"dashcards":[
+		  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1},
+		  {"id":11,"card_id":101,"row":4,"col":0,"size_x":4,"size_y":6,"dashboard_tab_id":1},
+		  {"id":12,"card_id":555,"row":10,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1}
+		],"tabs":[{"id":1,"name":"Tab 1"}]}`},
+		{"card removed concurrently", `{"id":42,"dashcards":[
+		  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1}
+		],"tabs":[{"id":1,"name":"Tab 1"}]}`},
+		{"card moved concurrently", `{"id":42,"dashcards":[
+		  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1},
+		  {"id":11,"card_id":101,"row":4,"col":6,"size_x":4,"size_y":6,"dashboard_tab_id":1}
+		],"tabs":[{"id":1,"name":"Tab 1"}]}`},
+		{"card resized concurrently", `{"id":42,"dashcards":[
+		  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1},
+		  {"id":11,"card_id":101,"row":4,"col":0,"size_x":8,"size_y":6,"dashboard_tab_id":1}
+		],"tabs":[{"id":1,"name":"Tab 1"}]}`},
+		{"cards reordered concurrently", `{"id":42,"dashcards":[
+		  {"id":11,"card_id":101,"row":4,"col":0,"size_x":4,"size_y":6,"dashboard_tab_id":1},
+		  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1}
+		],"tabs":[{"id":1,"name":"Tab 1"}]}`},
+		{"tab added concurrently", `{"id":42,"dashcards":[
+		  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"dashboard_tab_id":1},
+		  {"id":11,"card_id":101,"row":4,"col":0,"size_x":4,"size_y":6,"dashboard_tab_id":1}
+		],"tabs":[{"id":1,"name":"Tab 1"},{"id":2,"name":"Tab 2"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAddCardFlags(t)
+			srv, calls, _ := newScriptedDashboardServer(t, []string{first, tc.second}, echoPutResponse)
+
+			origURL, origKey := urlFlag, apiKeyFlag
+			urlFlag, apiKeyFlag = srv.URL, "test-key"
+			defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
+
+			yesFlag = true
+			addCardSizeXFlag, addCardSizeYFlag = 4, 4
+			stop := captureStdout(t)
+
+			err := dashboardsAddCardCmd.RunE(dashboardsAddCardCmd, []string{"42", "102"})
+			if err == nil {
+				t.Fatal("expected an error when the dashboard changed between the read and the write")
+			}
+			for _, want := range []string{"dashboard 42 changed between read and write", "nothing was written", "re-run"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("expected the error to contain %q, got: %v", want, err)
+				}
+			}
+			if n := countPuts(*calls); n != 0 {
+				t.Errorf("expected ZERO PUTs after a concurrent change, got %d: %v", n, *calls)
+			}
+			if len(*calls) != 2 {
+				t.Errorf("expected exactly 2 GETs (read + re-read), got: %v", *calls)
+			}
+			if out := stop(); strings.TrimSpace(out) != "" {
+				t.Errorf("an aborted add-card must not print a result, got: %q", out)
+			}
+		})
+	}
+}
+
+// TestDashboardsAddCard_VolatileFieldsOnly_StillPuts pins the other half of
+// the re-read contract: the comparison is structural, not byte-wise. The
+// embedded card objects carry view counters and timestamps that move when
+// someone merely opens the dashboard (and the server is free to reorder
+// keys/whitespace); none of that may abort the write. The PUT body must
+// still be built from the FIRST read.
+func TestDashboardsAddCard_VolatileFieldsOnly_StillPuts(t *testing.T) {
+	resetAddCardFlags(t)
+	const first = `{"id":42,"view_count":7,"dashcards":[
+	  {"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4,"action_id":7,"card":{"id":100,"view_count":5,"last_used_at":"2026-12-01T10:00:00Z"}}
+	],"tabs":[]}`
+	const second = `{"dashcards":[{"card":{"last_used_at":"2026-12-06T09:30:00Z","view_count":6,"id":100},"size_y":4,"size_x":4,"col":0,"row":0,"card_id":100,"id":10,"action_id":7}],"tabs":[],"view_count":8,"id":42}`
+	srv, calls, putBody := newScriptedDashboardServer(t, []string{first, second}, echoPutResponse)
+
+	origURL, origKey := urlFlag, apiKeyFlag
+	urlFlag, apiKeyFlag = srv.URL, "test-key"
+	defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
+
+	yesFlag = true
+	addCardSizeXFlag, addCardSizeYFlag = 4, 4
+	captureStdout(t)
+
+	if err := dashboardsAddCardCmd.RunE(dashboardsAddCardCmd, []string{"42", "102"}); err != nil {
+		t.Fatalf("RunE: a view-counter/timestamp-only difference must not abort the write: %v", err)
+	}
+	if n := countPuts(*calls); n != 1 {
+		t.Fatalf("expected exactly 1 PUT, got %d: %v", n, *calls)
+	}
+	dc10 := gjson.GetBytes(*putBody, `dashcards.#(id=10)`)
+	if got := dc10.Get("card.view_count").Int(); got != 5 {
+		t.Errorf("PUT body dashcard 10 card.view_count = %d, want 5 (the body must come from the first read)", got)
+	}
+	if got := dc10.Get("action_id").Int(); got != 7 {
+		t.Errorf("PUT body dashcard 10 action_id = %d, want 7 (must survive verbatim)", got)
+	}
+}
+
+// TestDashboardsAddCard_SecondGetUnusable_NoPut pins that the re-read is a
+// hard precondition for the write: if it fails, or comes back without a
+// dashcards array, there is nothing to compare against and no PUT is sent.
+func TestDashboardsAddCard_SecondGetUnusable_NoPut(t *testing.T) {
+	const first = `{"id":42,"dashcards":[],"tabs":[]}`
+	cases := []struct {
+		name   string
+		second string
+	}{
+		{"second GET fails", "404"},
+		// An EMPTY dashboard is the case where "no dashcards key" and "no
+		// dashcards" would otherwise fingerprint the same.
+		{"second GET has no dashcards key", `{"id":42,"name":"no dashcards key here"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAddCardFlags(t)
+			srv, calls, _ := newScriptedDashboardServer(t, []string{first, tc.second}, echoPutResponse)
+
+			origURL, origKey := urlFlag, apiKeyFlag
+			urlFlag, apiKeyFlag = srv.URL, "test-key"
+			defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
+
+			yesFlag = true
+			err := dashboardsAddCardCmd.RunE(dashboardsAddCardCmd, []string{"42", "102"})
+			if err == nil {
+				t.Fatal("expected an error when the re-read before the write is unusable")
+			}
+			if !strings.Contains(err.Error(), "nothing was written") {
+				t.Errorf("expected the error to say nothing was written, got: %v", err)
+			}
+			if n := countPuts(*calls); n != 0 {
+				t.Errorf("expected ZERO PUTs, got %d: %v", n, *calls)
+			}
+		})
+	}
+}
+
+// TestDashboardsAddCard_ExistingIDMissingAfterPut_Errors pins the post-write
+// check: a 2xx PUT whose response no longer contains a dashcard that was on
+// the dashboard before is NOT a success — the command must fail, name the
+// missing dashcard ids, and point at the revision history for recovery.
+func TestDashboardsAddCard_ExistingIDMissingAfterPut_Errors(t *testing.T) {
+	resetAddCardFlags(t)
+	get := `{"id":42,"dashcards":` + twoExoticDashcards + `,"tabs":[]}`
+	// The response keeps dashcard 10 and the new card, but 11 is gone.
+	srv, calls, _ := newScriptedDashboardServer(t, []string{get}, func([]byte) string {
+		return `{"id":42,"dashcards":[{"id":10,"card_id":100},{"id":999,"card_id":102}]}`
+	})
+
+	origURL, origKey := urlFlag, apiKeyFlag
+	urlFlag, apiKeyFlag = srv.URL, "test-key"
+	defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
+
+	yesFlag = true
+	addCardSizeXFlag, addCardSizeYFlag = 4, 4
+	stop := captureStdout(t)
+
+	err := dashboardsAddCardCmd.RunE(dashboardsAddCardCmd, []string{"42", "102"})
+	if err == nil {
+		t.Fatal("expected an error when a pre-existing dashcard id is missing from the PUT response")
+	}
+	if n := countPuts(*calls); n != 1 {
+		t.Fatalf("expected the PUT to have been sent once, got %d: %v", n, *calls)
+	}
+	for _, want := range []string{"dashcard ids: [11]", "mbx dashboards revisions 42"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected the error to contain %q, got: %v", want, err)
+		}
+	}
+	if out := stop(); strings.TrimSpace(out) != "" {
+		t.Errorf("a write that lost a dashcard must not print a success result, got: %q", out)
+	}
+}
+
+// TestDashboardsAddCard_PutResponseWithoutDashcards_StillSucceeds pins that
+// the post-write check only runs when there is something to check: a PUT
+// response with no dashcards array keeps the previous behaviour — success,
+// dashcard_id 0, and a stderr note that the new id couldn't be identified.
+func TestDashboardsAddCard_PutResponseWithoutDashcards_StillSucceeds(t *testing.T) {
+	resetAddCardFlags(t)
+	get := `{"id":42,"dashcards":` + twoExoticDashcards + `,"tabs":[]}`
+	srv, calls, _ := newScriptedDashboardServer(t, []string{get}, func([]byte) string {
+		return `{"id":42,"name":"no dashcards in this response"}`
+	})
+
+	origURL, origKey := urlFlag, apiKeyFlag
+	urlFlag, apiKeyFlag = srv.URL, "test-key"
+	defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
+
+	yesFlag = true
+	addCardSizeXFlag, addCardSizeYFlag = 4, 4
+	stop := captureStdout(t)
+
+	var runErr error
+	stderr := captureStderr(t, func() {
+		runErr = dashboardsAddCardCmd.RunE(dashboardsAddCardCmd, []string{"42", "102"})
+	})
+	if runErr != nil {
+		t.Fatalf("RunE: %v", runErr)
+	}
+	if n := countPuts(*calls); n != 1 {
+		t.Errorf("expected exactly 1 PUT, got %d: %v", n, *calls)
+	}
+	if !strings.Contains(stderr, "could not identify new dashcard id") {
+		t.Errorf("expected the stderr note about the unidentified dashcard id, got: %q", stderr)
+	}
+	out := stop()
+	if gjson.Get(out, "dashboard_id").Int() != 42 || gjson.Get(out, "card_id").Int() != 102 {
+		t.Errorf("expected the normal success output, got: %q", out)
+	}
+	if gjson.Get(out, "dashcard_id").Int() != 0 {
+		t.Errorf("expected dashcard_id 0 when the response has no dashcards, got: %q", out)
 	}
 }
 
