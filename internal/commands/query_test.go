@@ -1,13 +1,12 @@
 package commands
 
 import (
+	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -38,21 +37,41 @@ func TestSimplifyQueryResponse_Basic(t *testing.T) {
 	}
 }
 
-// TestSimplifyQueryResponse_TruncationMarker pins the agent-mode contract: when
-// the row cap is hit, the simplified output carries truncated:true + row_cap:N
-// + row_cap_source:"client" (downstream agents dispatch on these). Emits a
-// stderr warning — that's fine.
-func TestSimplifyQueryResponse_TruncationMarker(t *testing.T) {
-	resp := []byte(`{"row_count":100,"running_time":5,"database_id":2,"data":{"cols":[{"name":"x"}],"rows":[[1]]}}`)
-	out := simplifyQueryResponse(resp, 100) // rowCount(100) >= rowCap(100)
-	if !gjson.GetBytes(out, "truncated").Bool() {
-		t.Errorf("expected truncated=true: %s", out)
+// TestSimplifyQueryResponse_ExactTruncation pins the client-cap contract:
+// the query is sent asking for rowCap+1 rows, so the marker (truncated:true +
+// row_cap:N + row_cap_source:"client") fires only when more than rowCap rows
+// came back — and then exactly rowCap rows are returned. A result of exactly
+// rowCap rows was not cut and must carry no marker.
+func TestSimplifyQueryResponse_ExactTruncation(t *testing.T) {
+	const rowCap = 100
+
+	out := simplifyQueryResponse([]byte(datasetBody(rowCap)), rowCap)
+	if gjson.GetBytes(out, "truncated").Exists() || gjson.GetBytes(out, "row_cap").Exists() {
+		t.Errorf("exactly rowCap rows must not be marked truncated: %s", out[:120])
 	}
-	if gjson.GetBytes(out, "row_cap").Int() != 100 {
-		t.Errorf("expected row_cap=100: %s", out)
+	if n := gjson.GetBytes(out, "row_count").Int(); n != rowCap {
+		t.Errorf("row_count = %d, want %d", n, rowCap)
+	}
+
+	out = simplifyQueryResponse([]byte(datasetBody(rowCap+1)), rowCap)
+	if !gjson.GetBytes(out, "truncated").Bool() {
+		t.Errorf("expected truncated=true for rowCap+1 rows")
+	}
+	if gjson.GetBytes(out, "row_cap").Int() != rowCap {
+		t.Errorf("expected row_cap=%d", rowCap)
 	}
 	if gjson.GetBytes(out, "row_cap_source").String() != "client" {
-		t.Errorf("expected row_cap_source=client: %s", out)
+		t.Errorf("expected row_cap_source=client")
+	}
+	if n := len(gjson.GetBytes(out, "rows").Array()); n != rowCap {
+		t.Errorf("returned %d rows, want %d", n, rowCap)
+	}
+	if n := gjson.GetBytes(out, "row_count").Int(); n != rowCap {
+		t.Errorf("row_count = %d, want %d (the number of rows returned)", n, rowCap)
+	}
+	// The rows kept are the first rowCap, in order.
+	if first, last := gjson.GetBytes(out, "rows.0.0").Int(), gjson.GetBytes(out, "rows.99.0").Int(); first != 0 || last != 99 {
+		t.Errorf("expected rows 0..99, got first=%d last=%d", first, last)
 	}
 }
 
@@ -69,16 +88,18 @@ func TestSimplifyQueryResponse_NoRows(t *testing.T) {
 // 2,000-row display cap gets flagged row_cap_source:"server" — a heuristic,
 // since a genuine 2,000-row result looks identical.
 func TestSimplifyQueryResponse_ServerCapMarker(t *testing.T) {
-	resp := []byte(`{"row_count":2000,"running_time":40,"database_id":2,"data":{"cols":[{"name":"id"}],"rows":[[1]]}}`)
-	out := simplifyQueryResponse(resp, 0)
+	out := simplifyQueryResponse([]byte(datasetBody(metabaseServerRowCap)), 0)
 	if !gjson.GetBytes(out, "truncated").Bool() {
-		t.Errorf("expected truncated=true at exactly 2000 rows with no client cap: %s", out)
+		t.Errorf("expected truncated=true at exactly 2000 rows with no client cap")
 	}
 	if gjson.GetBytes(out, "row_cap").Int() != 2000 {
-		t.Errorf("expected row_cap=2000: %s", out)
+		t.Errorf("expected row_cap=2000")
 	}
 	if gjson.GetBytes(out, "row_cap_source").String() != "server" {
-		t.Errorf("expected row_cap_source=server: %s", out)
+		t.Errorf("expected row_cap_source=server")
+	}
+	if n := gjson.GetBytes(out, "row_count").Int(); n != 2000 {
+		t.Errorf("row_count = %d, want 2000", n)
 	}
 }
 
@@ -86,20 +107,125 @@ func TestSimplifyQueryResponse_ServerCapMarker(t *testing.T) {
 // rows with no client cap must NOT be flagged (only an exact 2,000 match is
 // pessimistically assumed truncated).
 func TestSimplifyQueryResponse_JustUnderServerCap(t *testing.T) {
-	resp := []byte(`{"row_count":1999,"running_time":40,"database_id":2,"data":{"cols":[{"name":"id"}],"rows":[[1]]}}`)
-	out := simplifyQueryResponse(resp, 0)
+	out := simplifyQueryResponse([]byte(datasetBody(metabaseServerRowCap-1)), 0)
 	if gjson.GetBytes(out, "truncated").Exists() {
-		t.Errorf("must not be marked truncated at 1999 rows with no client cap: %s", out)
+		t.Errorf("must not be marked truncated at 1999 rows with no client cap")
 	}
 }
 
 // TestSimplifyQueryResponse_ClientCapNotReached pins the negative case: a
-// client cap that was set but not hit must not emit any marker.
+// client cap that was set but not hit must not emit any marker — including
+// at 2,000 rows, where the server heuristic does not apply because the
+// query's own max-results constraint replaced Metabase's display cap.
 func TestSimplifyQueryResponse_ClientCapNotReached(t *testing.T) {
-	resp := []byte(`{"row_count":50,"running_time":5,"database_id":2,"data":{"cols":[{"name":"x"}],"rows":[[1]]}}`)
-	out := simplifyQueryResponse(resp, 100) // rowCap=100, rowCount=50 < 100
+	out := simplifyQueryResponse([]byte(datasetBody(50)), 100)
 	if gjson.GetBytes(out, "truncated").Exists() {
-		t.Errorf("must not be marked truncated when rowCount < rowCap: %s", out)
+		t.Errorf("must not be marked truncated when fewer rows than the cap came back")
+	}
+	out = simplifyQueryResponse([]byte(datasetBody(metabaseServerRowCap)), 5000)
+	if gjson.GetBytes(out, "truncated").Exists() {
+		t.Errorf("must not apply the server heuristic when a client cap was sent")
+	}
+}
+
+// TestQuery_RowCapRequestsOneExtraRow drives `query --rows N` end to end:
+// Metabase is asked for N+1 rows; N+1 back means cut (marker, N rows
+// returned), exactly N back means complete (no marker).
+func TestQuery_RowCapRequestsOneExtraRow(t *testing.T) {
+	setAgentMode(t, false)
+	available := 0 // rows the fake database holds
+	var gotMax, gotBare int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotMax = gjson.GetBytes(body, "constraints.max-results").Int()
+		gotBare = gjson.GetBytes(body, "constraints.max-results-bare-rows").Int()
+		n := available
+		if gotMax > 0 && int64(n) > gotMax {
+			n = int(gotMax)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(datasetBody(n)))
+	}))
+	defer srv.Close()
+	args := []string{"query", "SELECT n FROM t", "--rows", "5", "--database", "2", "--url", srv.URL, "--api-key", "k"}
+
+	available = 5
+	stdout, _, err := runMbx(t, args...)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if gotMax != 6 || gotBare != 6 {
+		t.Errorf("expected constraints of rows+1 = 6, got max-results=%d max-results-bare-rows=%d", gotMax, gotBare)
+	}
+	if gjson.Get(stdout, "truncated").Exists() {
+		t.Errorf("exactly --rows rows must not be marked truncated: %s", stdout)
+	}
+	if gjson.Get(stdout, "row_count").Int() != 5 || len(gjson.Get(stdout, "rows").Array()) != 5 {
+		t.Errorf("expected 5 rows: %s", stdout)
+	}
+
+	available = 6
+	stdout, stderr, err := runMbx(t, args...)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !gjson.Get(stdout, "truncated").Bool() || gjson.Get(stdout, "row_cap").Int() != 5 ||
+		gjson.Get(stdout, "row_cap_source").String() != "client" {
+		t.Errorf("expected the client truncation marker: %s", stdout)
+	}
+	if gjson.Get(stdout, "row_count").Int() != 5 || len(gjson.Get(stdout, "rows").Array()) != 5 {
+		t.Errorf("expected exactly 5 rows returned: %s", stdout)
+	}
+	if !strings.Contains(stderr, "result capped at --rows 5") {
+		t.Errorf("expected the stderr warning, got: %q", stderr)
+	}
+
+	// --raw prints Metabase's response as is, so it asks for exactly N.
+	stdout, _, err = runMbx(t, append(args, "--raw")...)
+	if err != nil {
+		t.Fatalf("query --raw: %v", err)
+	}
+	if gotMax != 5 {
+		t.Errorf("--raw must ask for exactly --rows, got max-results=%d", gotMax)
+	}
+	if n := len(gjson.Get(stdout, "data.rows").Array()); n != 5 {
+		t.Errorf("--raw returned %d rows, want 5", n)
+	}
+}
+
+// TestQuery_AgentModeDefaultCap pins the agent default: no --rows under
+// agent mode caps at 100 (asking for 101), --rows 0 sends no constraint.
+func TestQuery_AgentModeDefaultCap(t *testing.T) {
+	setAgentMode(t, true)
+	var gotConstraints gjson.Result
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotConstraints = gjson.GetBytes(body, "constraints")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(datasetBody(101)))
+	}))
+	defer srv.Close()
+
+	stdout, _, err := runMbx(t, "query", "SELECT n FROM t", "--database", "2", "--url", srv.URL, "--api-key", "k")
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if gotConstraints.Get("max-results").Int() != agentDefaultRows+1 {
+		t.Errorf("expected max-results=%d, got constraints: %s", agentDefaultRows+1, gotConstraints.Raw)
+	}
+	if !gjson.Get(stdout, "truncated").Bool() || len(gjson.Get(stdout, "rows").Array()) != agentDefaultRows {
+		t.Errorf("expected %d rows and the marker", agentDefaultRows)
+	}
+
+	stdout, _, err = runMbx(t, "query", "SELECT n FROM t", "--rows", "0", "--database", "2", "--url", srv.URL, "--api-key", "k")
+	if err != nil {
+		t.Fatalf("query --rows 0: %v", err)
+	}
+	if gotConstraints.Exists() {
+		t.Errorf("--rows 0 must send no constraints, got: %s", gotConstraints.Raw)
+	}
+	if gjson.Get(stdout, "truncated").Exists() || len(gjson.Get(stdout, "rows").Array()) != 101 {
+		t.Errorf("--rows 0 must return every row unmarked")
 	}
 }
 
@@ -167,7 +293,7 @@ func TestQueryCSV_StreamsThroughExportEndpoint(t *testing.T) {
 // TestQueryCSV_CurlyPrefixedRealCSVStreamsThroughUnchanged pins the edge
 // case the review flagged: a genuine CSV export can legitimately start with
 // '{' — e.g. a column literally named "{x}" (SELECT 1 AS "{x}"). The
-// streamOrEnvelope peek must not mistake this for an error body; since the
+// streamExport peek must not mistake this for an error body; since the
 // content isn't valid JSON with an "error" key, it must stream through
 // byte-identical with no envelope and exit 0.
 func TestQueryCSV_CurlyPrefixedRealCSVStreamsThroughUnchanged(t *testing.T) {
@@ -210,70 +336,46 @@ func TestQueryCSV_CurlyPrefixedRealCSVStreamsThroughUnchanged(t *testing.T) {
 	}
 }
 
-// TestQueryCSV_ErrorRoutesThroughEnvelope pins carried finding B (Wave 1
-// review): before this, a --csv PostStream failure bare-`return err`ed
-// while the JSON path called emitErrorEnvelope — agent loops grepping
-// stderr for {"error":{kind,...}} got nothing on a CSV failure. The CSV
-// path must emit the same A3 envelope.
-func TestQueryCSV_ErrorRoutesThroughEnvelope(t *testing.T) {
+// TestQueryCSV_HTTPErrorIsTypedWithDB pins carried finding B (Wave 1
+// review): a --csv PostStream failure must reach the error envelope like
+// the JSON path does. The envelope is emitted once, by Execute, from the
+// returned error — so that error must stay typed and carry the database.
+func TestQueryCSV_HTTPErrorIsTypedWithDB(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"message":"Unknown column 'stato' in 'field list'"}`))
 	}))
 	defer srv.Close()
 
-	origURL, origKey, origDB, origCSV := urlFlag, apiKeyFlag, databaseFlag, queryCSVFlag
-	urlFlag, apiKeyFlag, databaseFlag, queryCSVFlag = srv.URL, "test-key", "2", true
-	defer func() {
-		urlFlag, apiKeyFlag, databaseFlag, queryCSVFlag = origURL, origKey, origDB, origCSV
-	}()
-
-	origStderr := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	os.Stderr = w
-
-	runErr := queryCmd.RunE(queryCmd, []string{"SELECT stato FROM ordini"})
-
-	w.Close()
-	os.Stderr = origStderr
-	stderrBytes, _ := io.ReadAll(r)
-
-	if runErr == nil {
+	_, stderr, err := runMbx(t, "query", "SELECT stato FROM ordini", "--csv", "--database", "2", "--url", srv.URL, "--api-key", "k")
+	if err == nil {
 		t.Fatal("expected an error for a 400 response on the CSV export path")
 	}
-	// Find the A3 envelope line — agents grep for the first line starting
-	// with `{"error":`, but the resolved-DB echo and the ordini lint warning
-	// legitimately precede it on stderr, so scan rather than assume line 0.
-	var envelopeLine string
-	for _, line := range strings.Split(string(stderrBytes), "\n") {
-		if strings.HasPrefix(line, `{"error"`) {
-			envelopeLine = line
-			break
-		}
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected a *client.APIError in the chain, got %T: %v", err, err)
 	}
-	if envelopeLine == "" {
-		t.Fatalf("expected a stderr line starting with {\"error\": (the A3 envelope), got: %q", stderrBytes)
+	lines := envelopeLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly one envelope line, got %d: %q", len(lines), stderr)
 	}
-	if !gjson.Get(envelopeLine, "error.kind").Exists() {
-		t.Errorf("expected an \"error.kind\" key in the envelope, got: %s", envelopeLine)
+	if gjson.Get(lines[0], "error.kind").String() != "unknown_column" {
+		t.Errorf("expected kind=unknown_column, got: %s", lines[0])
 	}
-	if gjson.Get(envelopeLine, "error.db").Int() != 2 {
-		t.Errorf("expected error.db=2, got: %s", envelopeLine)
+	if gjson.Get(lines[0], "error.db").Int() != 2 {
+		t.Errorf("expected error.db=2, got: %s", lines[0])
 	}
 }
 
-// TestQueryCSV_200WithJSONErrorBodyRoutesThroughEnvelope pins a real-world
-// gap found via live smoke testing: Metabase's /api/dataset/csv endpoint
-// responds 200 (not a non-2xx status) with a JSON error body — not real CSV
-// — when the QUERY ITSELF fails (e.g. a bad column). Before this, the JSON
-// error payload silently streamed to stdout as if it were CSV data and the
-// command exited 0. This is the MOST COMMON --csv failure shape in
-// practice (any bad-SQL query), so it needed its own detection, separate
-// from carried finding B's non-2xx PostStream error path.
-func TestQueryCSV_200WithJSONErrorBodyRoutesThroughEnvelope(t *testing.T) {
+// TestQueryCSV_200WithJSONErrorBodyIsAQueryError pins a real-world gap found
+// via live smoke testing: Metabase's /api/dataset/csv endpoint responds 200
+// (not a non-2xx status) with a JSON error body — not real CSV — when the
+// QUERY ITSELF fails (e.g. a bad column). Before this, the JSON error
+// payload silently streamed to stdout as if it were CSV data and the command
+// exited 0. This is the MOST COMMON --csv failure shape in practice (any
+// bad-SQL query), so it needed its own detection, separate from the non-2xx
+// PostStream error path above.
+func TestQueryCSV_200WithJSONErrorBodyIsAQueryError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Real Metabase behavior: 200 OK, JSON body, even on query failure.
 		w.WriteHeader(http.StatusOK)
@@ -281,131 +383,25 @@ func TestQueryCSV_200WithJSONErrorBodyRoutesThroughEnvelope(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	origURL, origKey, origDB, origCSV := urlFlag, apiKeyFlag, databaseFlag, queryCSVFlag
-	urlFlag, apiKeyFlag, databaseFlag, queryCSVFlag = srv.URL, "test-key", "2", true
-	defer func() {
-		urlFlag, apiKeyFlag, databaseFlag, queryCSVFlag = origURL, origKey, origDB, origCSV
-	}()
-
-	origStdout, origStderr := os.Stdout, os.Stderr
-	rOut, wOut, _ := os.Pipe()
-	rErr, wErr, _ := os.Pipe()
-	os.Stdout, os.Stderr = wOut, wErr
-
-	runErr := queryCmd.RunE(queryCmd, []string{"SELECT bad_col FROM ordini"})
-
-	wOut.Close()
-	wErr.Close()
-	os.Stdout, os.Stderr = origStdout, origStderr
-	stdoutBytes, _ := io.ReadAll(rOut)
-	stderrBytes, _ := io.ReadAll(rErr)
-
-	if runErr == nil {
+	stdout, stderr, err := runMbx(t, "query", "SELECT bad_col FROM ordini", "--csv", "--database", "2", "--url", srv.URL, "--api-key", "k")
+	if err == nil {
 		t.Fatal("expected an error for a 200-with-JSON-error-body CSV response")
 	}
-	if len(stdoutBytes) != 0 {
-		t.Errorf("the JSON error body must NOT be streamed to stdout as if it were CSV, got: %q", stdoutBytes)
+	if stdout != "" {
+		t.Errorf("the JSON error body must NOT be streamed to stdout as if it were CSV, got: %q", stdout)
 	}
-	var envelopeLine string
-	for _, line := range strings.Split(string(stderrBytes), "\n") {
-		if strings.HasPrefix(line, `{"error"`) {
-			envelopeLine = line
-			break
-		}
+	var qe *queryError
+	if !errors.As(err, &qe) {
+		t.Fatalf("expected a *queryError, got %T: %v", err, err)
 	}
-	if envelopeLine == "" {
-		t.Fatalf("expected an A3 envelope line on stderr, got: %q", stderrBytes)
+	if qe.Kind != "unknown_column" || qe.Column != "bad_col" || qe.Table != "ordini" || qe.DB != 2 {
+		t.Errorf("unexpected queryError: %+v", qe)
 	}
-	if gjson.Get(envelopeLine, "error.kind").String() != "unknown_column" {
-		t.Errorf("expected kind=unknown_column, got: %s", envelopeLine)
+	if got := exitCodeOf(err); got != 3 {
+		t.Errorf("exit code = %d, want 3", got)
 	}
-}
-
-// TestEmitErrorEnvelope_SandboxHintForProdHost pins the W7 sandbox hint
-// directly: a network-class *client.APIError whose URL targets
-// sandboxAgentHost must carry a hint naming dangerouslyDisableSandbox — the
-// documented operational trap this fixes. Exercised as a unit test (not a
-// live smoke) because the failure depends on the caller's sandbox and can't
-// be reproduced reliably against a live host.
-func TestEmitErrorEnvelope_SandboxHintForProdHost(t *testing.T) {
-	err := &client.APIError{
-		StatusCode: 0,
-		Method:     "POST",
-		URL:        "https://" + sandboxAgentHost + "/api/dataset",
-		Cause:      &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
-	}
-
-	origStderr := os.Stderr
-	r, w, perr := os.Pipe()
-	if perr != nil {
-		t.Fatalf("os.Pipe: %v", perr)
-	}
-	os.Stderr = w
-
-	emitErrorEnvelope(err, 2, "SELECT 1")
-
-	w.Close()
-	os.Stderr = origStderr
-	stderrBytes, _ := io.ReadAll(r)
-
-	var line string
-	for _, l := range strings.Split(string(stderrBytes), "\n") {
-		if strings.HasPrefix(l, `{"error"`) {
-			line = l
-			break
-		}
-	}
-	if line == "" {
-		t.Fatalf("expected an A3 envelope line, got: %q", stderrBytes)
-	}
-	if gjson.Get(line, "error.kind").String() != "network" {
-		t.Fatalf("expected kind=network, got: %s", line)
-	}
-	hint := gjson.Get(line, "error.hint").String()
-	if !strings.Contains(hint, "dangerouslyDisableSandbox") {
-		t.Errorf("expected the hint to name dangerouslyDisableSandbox, got: %q", hint)
-	}
-	if !strings.Contains(hint, sandboxAgentHost) {
-		t.Errorf("expected the hint to name the host, got: %q", hint)
-	}
-}
-
-// TestEmitErrorEnvelope_NoSandboxHintForOtherHost pins the negative case: a
-// network-class failure against a DIFFERENT host (e.g. a local dev
-// Metabase, or the connection-refused smoke's --url localhost:9) must not
-// get the prod-specific sandbox hint — it would misdirect the reader.
-func TestEmitErrorEnvelope_NoSandboxHintForOtherHost(t *testing.T) {
-	err := &client.APIError{
-		StatusCode: 0,
-		Method:     "POST",
-		URL:        "https://localhost:9/api/dataset",
-		Cause:      &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
-	}
-
-	origStderr := os.Stderr
-	r, w, perr := os.Pipe()
-	if perr != nil {
-		t.Fatalf("os.Pipe: %v", perr)
-	}
-	os.Stderr = w
-
-	emitErrorEnvelope(err, 2, "SELECT 1")
-
-	w.Close()
-	os.Stderr = origStderr
-	stderrBytes, _ := io.ReadAll(r)
-
-	var line string
-	for _, l := range strings.Split(string(stderrBytes), "\n") {
-		if strings.HasPrefix(l, `{"error"`) {
-			line = l
-			break
-		}
-	}
-	if line == "" {
-		t.Fatalf("expected an A3 envelope line, got: %q", stderrBytes)
-	}
-	if gjson.Get(line, "error.hint").Exists() {
-		t.Errorf("expected no hint for a non-prod host, got: %s", line)
+	lines := envelopeLines(stderr)
+	if len(lines) != 1 || gjson.Get(lines[0], "error.kind").String() != "unknown_column" {
+		t.Errorf("expected exactly one unknown_column envelope, got: %q", lines)
 	}
 }

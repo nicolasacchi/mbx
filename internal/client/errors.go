@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -82,12 +83,17 @@ func (e *APIError) Kind() string {
 		return classifyTransportErr(e.Cause)
 	case strings.Contains(e.Body, "Unknown column"):
 		return "unknown_column"
-	case strings.Contains(e.Body, "doesn't exist") || strings.Contains(e.Body, "Table"):
+	case reUnknownTable.MatchString(e.Body):
 		return "unknown_table"
 	default:
 		return "client_error"
 	}
 }
+
+// reUnknownTable matches a MySQL-style missing-table message
+// ("Table 'db.tbl' doesn't exist", with or without quoting). The bare word
+// "Table" is not enough: plenty of unrelated 400 bodies mention a table.
+var reUnknownTable = regexp.MustCompile(`Table \S+ doesn't exist`)
 
 // classifyTransportErr maps a transport-layer failure to "timeout" or
 // "network" — falling back to "client_error" for anything unrecognized

@@ -25,6 +25,11 @@ func TestAPIError_Kind(t *testing.T) {
 		{503, "", "server_error"},
 		{400, "Unknown column 'stato' in 'field list'", "unknown_column"},
 		{400, "Table 'cercafarmaco.foo' doesn't exist", "unknown_table"},
+		{400, `{"message":"Table 'cercafarmaco.foo' doesn't exist"}`, "unknown_table"},
+		// The bare word "Table", or "doesn't exist" about something else, is
+		// not an unknown-table error.
+		{400, `{"message":"Table id must be an integer"}`, "client_error"},
+		{400, `{"message":"Card 12 doesn't exist"}`, "client_error"},
 		{400, "plain bad request", "client_error"},
 	}
 	for _, tc := range cases {

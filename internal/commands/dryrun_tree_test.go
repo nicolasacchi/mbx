@@ -29,8 +29,6 @@ func leafCommands(c *cobra.Command, out *[]*cobra.Command) {
 // --yes against a fake server and fails if any state-changing request
 // (anything but GET or a read-only POST) arrives.
 func TestDryRun_WholeTreeSendsNoWrites(t *testing.T) {
-	disablePrewarm = true
-	defer func() { disablePrewarm = false }()
 	var mu sync.Mutex
 	var writes []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -74,7 +72,8 @@ func TestDryRun_WholeTreeSendsNoWrites(t *testing.T) {
 		rootCmd.SetArgs(args)
 		rootCmd.SetOut(io.Discard)
 		rootCmd.SetErr(io.Discard)
-		_ = Execute() // validation errors are fine; only writes matter
+		_ = Execute()          // validation errors are fine; only writes matter
+		resetParsedFlags(args) // don't leak --dry-run/--name/... into later tests
 	}
 	rootCmd.SetOut(nil)
 	rootCmd.SetErr(nil)

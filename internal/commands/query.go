@@ -1,21 +1,14 @@
 package commands
 
 import (
-	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
-	"regexp"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/tidwall/gjson"
 
-	"github.com/nicolasacchi/mbx/internal/client"
 	"github.com/nicolasacchi/mbx/internal/output"
 )
 
@@ -99,47 +92,30 @@ aggregation.`,
 			}
 			rc, err := c.PostStream(ctxBg(), "/api/dataset/csv", csvBody)
 			if err != nil {
-				// Carried finding B: the CSV path used to bare-return here
-				// while the JSON path below emits the A3 envelope — agent
-				// loops parsing stderr for {"error":{kind,...}} got nothing
-				// on a --csv failure. Route through the same envelope.
-				emitErrorEnvelope(err, db, sql)
-				return err
+				return withDB(err, db)
 			}
-			return streamOrEnvelope(rc, db, sql)
+			return streamExport(rc, db, sql)
 		}
 
 		// T2': resolve the row cap. Agent mode → 100, human mode → no cap,
 		// explicit --rows N always wins, --rows 0 always disables.
-		rowCap := queryRowsFlag
-		if !cmd.Flags().Changed("rows") && agentMode() {
-			rowCap = agentDefaultRows
-		}
+		rowCap := resolveRowCap(cmd, queryRowsFlag)
 
-		body := map[string]any{
-			"database": db,
-			"type":     "native",
-			"native": map[string]any{
-				"query": sql,
-			},
-		}
+		// Ask for one row more than the cap: N+1 rows back is the only exact
+		// signal that the result was cut (exactly N rows means it was not).
+		// --raw prints Metabase's response untouched, so it asks for exactly
+		// N — there is no marker to compute and the extra row would leak.
+		maxRows := 0
 		if rowCap > 0 {
-			body["constraints"] = map[string]any{
-				"max-results":           rowCap,
-				"max-results-bare-rows": rowCap,
+			maxRows = rowCap + 1
+			if queryRawFlag {
+				maxRows = rowCap
 			}
 		}
 
-		resp, err := c.PostQuery(ctxBg(), "/api/dataset", body)
+		resp, err := runDataset(ctxBg(), c, db, sql, maxRows)
 		if err != nil {
-			emitErrorEnvelope(err, db, sql)
 			return err
-		}
-
-		// Surface query-level errors (Metabase returns 200 with error in body).
-		if errStr := gjson.GetBytes(resp, "error").String(); errStr != "" {
-			emitErrorEnvelopeFromBody(errStr, gjson.GetBytes(resp, "error_type").String(), db, sql)
-			return fmt.Errorf("query error: %s", errStr)
 		}
 
 		if queryRawFlag {
@@ -159,38 +135,73 @@ func init() {
 	queryCmd.Flags().IntVar(&queryRowsFlag, "rows", 0, "Agent/client row cap (0 = unlimited; agent mode auto-defaults to 100). Separate from Metabase's own 2,000-row server display cap, which is detected heuristically and bypassed by --csv")
 }
 
-// simplifyQueryResponse reshapes the Metabase /api/dataset response into a
-// flatter form. Two independent truncation signals can fire, distinguished
-// by "row_cap_source" so agents can tell them apart:
-//   - "client": mbx's own --rows cap was hit (rowCap > 0 && rowCount >= rowCap).
-//   - "server": no client cap was requested, but the result came back at
-//     exactly Metabase's server-side display cap (metabaseServerRowCap).
-//     This is a heuristic — a genuine 2,000-row result is indistinguishable
-//     from a truncated one — so it's intentionally pessimistic ("may be").
+// resolveRowCap returns the client row cap for a command with a --rows flag
+// (query, cards execute): the flag when given, else 100 in agent mode, else
+// 0 (no cap).
+func resolveRowCap(cmd *cobra.Command, flagValue int) int {
+	if !cmd.Flags().Changed("rows") && agentMode() {
+		return agentDefaultRows
+	}
+	return flagValue
+}
+
+// simplifyQueryResponse reshapes a Metabase /api/dataset response into the
+// flatter {columns, rows, row_count, running_ms, database_id} form for a
+// query that was sent with rowCap+1 as its max-results constraint (or with
+// no constraint when rowCap <= 0, in which case Metabase's own 2,000-row
+// display cap applies). See simplifyResponse.
+func simplifyQueryResponse(resp []byte, rowCap int) []byte {
+	return simplifyResponse(resp, rowCap, rowCap <= 0)
+}
+
+// simplifyResponse is the shared reshaper. At most rowCap rows are returned
+// (rowCap <= 0: all of them) and row_count is the number of rows returned.
+// Two independent truncation signals can fire, distinguished by
+// "row_cap_source" so agents can tell them apart:
+//   - "client": mbx's own --rows cap cut the result — more than rowCap rows
+//     came back and the extra ones were dropped. Exact: a result of exactly
+//     rowCap rows is not marked.
+//   - "server": serverCapPossible (nothing overrode Metabase's display cap)
+//     and the result has exactly metabaseServerRowCap rows. This is a
+//     heuristic — a genuine 2,000-row result is indistinguishable from a
+//     truncated one — so it's intentionally pessimistic ("may be").
 //
 // Both markers survive `| jq` (the stderr warning may not).
-func simplifyQueryResponse(resp []byte, rowCap int) []byte {
+func simplifyResponse(resp []byte, rowCap int, serverCapPossible bool) []byte {
 	cols := gjson.GetBytes(resp, "data.cols.#.name").Array()
+	rowsRes := gjson.GetBytes(resp, "data.rows")
+	rowsRaw := json.RawMessage("[]")
 	rowCount := gjson.GetBytes(resp, "row_count").Int()
-	runMS := gjson.GetBytes(resp, "running_time").Int()
+	clientCut := false
+	if rowsRes.IsArray() {
+		rows := rowsRes.Array()
+		rowsRaw = json.RawMessage(rowsRes.Raw)
+		if rowCap > 0 && len(rows) > rowCap {
+			clientCut = true
+			rows = rows[:rowCap]
+			parts := make([]string, len(rows))
+			for i, r := range rows {
+				parts[i] = r.Raw
+			}
+			rowsRaw = json.RawMessage("[" + strings.Join(parts, ",") + "]")
+		}
+		rowCount = int64(len(rows))
+	}
 
 	out := map[string]any{
 		"columns":     gjsonResultStrings(cols),
-		"rows":        json.RawMessage(gjson.GetBytes(resp, "data.rows").Raw),
+		"rows":        rowsRaw,
 		"row_count":   rowCount,
-		"running_ms":  runMS,
+		"running_ms":  gjson.GetBytes(resp, "running_time").Int(),
 		"database_id": gjson.GetBytes(resp, "database_id").Int(),
 	}
-	if !gjson.GetBytes(resp, "data.rows").Exists() {
-		out["rows"] = json.RawMessage("[]")
-	}
 	switch {
-	case rowCap > 0 && rowCount >= int64(rowCap):
+	case clientCut:
 		out["truncated"] = true
 		out["row_cap"] = rowCap
 		out["row_cap_source"] = "client"
 		fmt.Fprintf(os.Stderr, "warning: result capped at --rows %d; pass --rows 0 for unlimited\n", rowCap)
-	case rowCap <= 0 && rowCount == metabaseServerRowCap:
+	case serverCapPossible && rowCount == metabaseServerRowCap:
 		out["truncated"] = true
 		out["row_cap"] = metabaseServerRowCap
 		out["row_cap_source"] = "server"
@@ -211,122 +222,3 @@ func gjsonResultStrings(rs []gjson.Result) []string {
 	}
 	return out
 }
-
-// A3 — structured error envelope. Emits one JSON object per error to stderr
-// before the human-readable error line. Agent loops can reliably grep the
-// first line that starts with `{"error":` and dispatch on `kind`.
-type errorEnvelope struct {
-	Kind    string `json:"kind"`
-	Message string `json:"message"`
-	Table   string `json:"table,omitempty"`
-	Column  string `json:"column,omitempty"`
-	Hint    string `json:"hint,omitempty"`
-	DB      int    `json:"db,omitempty"`
-}
-
-var (
-	reUnknownColumn = regexp.MustCompile(`Unknown column ['"]([^'"]+)['"]`)
-	reUnknownTable  = regexp.MustCompile(`Table ['"]?([^'" ]+)['"]? doesn't exist`)
-	reFromTable     = regexp.MustCompile(`(?i)\bfrom\s+([a-zA-Z_][a-zA-Z0-9_]*)`)
-)
-
-func emitErrorEnvelope(err error, db int, sql string) {
-	env := errorEnvelope{Kind: "client_error", Message: err.Error(), DB: db}
-	// errors.As (not a bare type assertion) so a wrapped error — e.g. the
-	// client's "max retries exceeded: %w" path — still yields its inner
-	// *client.APIError's Kind() instead of silently falling through to the
-	// "client_error" default (this is what let network/timeout failures
-	// (W7) go unclassified here even after client.go started typing them).
-	var k interface{ Kind() string }
-	if errors.As(err, &k) {
-		env.Kind = k.Kind()
-	}
-	if env.Kind == "network" {
-		var apiErr *client.APIError
-		if errors.As(err, &apiErr) {
-			if hint := networkFailureHint(apiErr.URL); hint != "" {
-				env.Hint = hint
-			}
-		}
-	}
-	emitEnvelope(env)
-}
-
-func emitErrorEnvelopeFromBody(errMsg, errType string, db int, sql string) {
-	env := errorEnvelope{Message: errMsg, DB: db}
-	switch {
-	case strings.Contains(errMsg, "Unknown column"):
-		env.Kind = "unknown_column"
-		if m := reUnknownColumn.FindStringSubmatch(errMsg); len(m) > 1 {
-			env.Column = m[1]
-		}
-		env.Table = guessTableFromSQL(sql)
-		env.Hint = gotchaHint(db, env.Table, env.Column)
-	case strings.Contains(errMsg, "doesn't exist"):
-		env.Kind = "unknown_table"
-		if m := reUnknownTable.FindStringSubmatch(errMsg); len(m) > 1 {
-			env.Table = m[1]
-		}
-	case errType == "invalid-query":
-		env.Kind = "invalid_query"
-	default:
-		env.Kind = "query_error"
-	}
-	emitEnvelope(env)
-}
-
-func emitEnvelope(env errorEnvelope) {
-	wrapped := map[string]errorEnvelope{"error": env}
-	b, err := json.Marshal(wrapped)
-	if err != nil {
-		return
-	}
-	fmt.Fprintln(os.Stderr, string(b))
-}
-
-// streamOrEnvelope drains an already-successful (2xx) PostStream response
-// and either pipes it to stdout unchanged, or — when it turns out to be an
-// error dressed up as a 200 — routes it through the A3 envelope with a
-// non-nil return. Shared by query --csv and cards export: Metabase's
-// export endpoints (/api/dataset/csv, /api/card/:id/query/:format)
-// respond 200 OK with a JSON error body instead of real export data when
-// the underlying query fails (e.g. a bad column) — PostStream only
-// classifies non-2xx as an error, so without this check the JSON error
-// payload would silently stream to stdout as if it were export data, exit
-// 0. Always closes rc.
-//
-// A genuine export body CAN legitimately start with '{' — a CSV column
-// literally named "{x}", or a json-format export shape that happens to
-// open with an object — so a '{'-leading body is inspected for gjson's
-// "error" key specifically rather than assumed to be an error outright;
-// anything '{'-leading without that key streams through byte-identical via
-// the same path a non-'{' body takes. Buffers at most one response body in
-// memory (only on the '{'-leading path, only until the error check runs);
-// the common non-error case never buffers.
-func streamOrEnvelope(rc io.ReadCloser, db int, sql string) error {
-	defer rc.Close()
-	br := bufio.NewReader(rc)
-	peek, _ := br.Peek(1)
-	if len(peek) == 0 || peek[0] != '{' {
-		_, err := io.Copy(os.Stdout, br)
-		return err
-	}
-	body, _ := io.ReadAll(br)
-	if errStr := gjson.GetBytes(body, "error").String(); errStr != "" {
-		emitErrorEnvelopeFromBody(errStr, gjson.GetBytes(body, "error_type").String(), db, sql)
-		return fmt.Errorf("query error: %s", errStr)
-	}
-	_, err := os.Stdout.Write(body)
-	return err
-}
-
-func guessTableFromSQL(sql string) string {
-	if m := reFromTable.FindStringSubmatch(sql); len(m) > 1 {
-		return strings.ToLower(m[1])
-	}
-	return ""
-}
-
-// quiet helpers
-var _ = url.Values{}
-var _ = http.MethodGet

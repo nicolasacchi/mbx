@@ -58,21 +58,9 @@ schema-correct so slash commands can stop hand-coding it.`,
 			return err
 		}
 
-		sql := buildOrdiniKPISQL(interval)
-
-		body := map[string]any{
-			"database": db,
-			"type":     "native",
-			"native":   map[string]any{"query": sql},
-		}
-		resp, err := c.PostQuery(ctxBg(), "/api/dataset", body)
+		resp, err := runDataset(ctxBg(), c, db, buildOrdiniKPISQL(interval), 0)
 		if err != nil {
-			emitErrorEnvelope(err, db, sql)
 			return err
-		}
-		if errStr := gjson.GetBytes(resp, "error").String(); errStr != "" {
-			emitErrorEnvelopeFromBody(errStr, gjson.GetBytes(resp, "error_type").String(), db, sql)
-			return fmt.Errorf("query error: %s", errStr)
 		}
 
 		out, err := decodeOrdiniKPIRow(resp, ordiniKpiWindowFlag)
@@ -152,11 +140,11 @@ var windowRegex = regexp.MustCompile(`^([0-9]+)([smhdwSMHDW])$`)
 func windowToMySQLInterval(w string) (string, error) {
 	m := windowRegex.FindStringSubmatch(w)
 	if m == nil {
-		return "", fmt.Errorf("invalid --window %q (expected e.g. 24h, 3d, 30m)", w)
+		return "", validationErrorf("invalid --window %q (expected e.g. 24h, 3d, 30m)", w)
 	}
 	n, err := strconv.Atoi(m[1])
 	if err != nil || n <= 0 {
-		return "", fmt.Errorf("invalid --window %q", w)
+		return "", validationErrorf("invalid --window %q", w)
 	}
 	unit := ""
 	switch m[2][0] {

@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -139,56 +140,36 @@ func resetCardsExportFlags(t *testing.T) {
 	t.Cleanup(func() { cardsExportFormat, cardsExportParams = origFormat, origParams })
 }
 
-// TestCardsExport_CSV_200WithJSONErrorBodyRoutesThroughEnvelope pins the
-// same real-world bug query --csv had (found via live smoke testing):
-// Metabase's /api/card/:id/query/csv endpoint responds 200 OK with a JSON
-// error body — not real CSV — when the underlying query fails. Before the
-// shared streamOrEnvelope helper, cards export bare-io.Copy'd the response,
-// so this JSON silently streamed to stdout as if it were CSV data, exit 0.
-func TestCardsExport_CSV_200WithJSONErrorBodyRoutesThroughEnvelope(t *testing.T) {
-	resetCardsExportFlags(t)
+// TestCardsExport_CSV_200WithJSONErrorBodyIsAQueryError pins the same
+// real-world bug query --csv had (found via live smoke testing): Metabase's
+// /api/card/:id/query/csv endpoint responds 200 OK with a JSON error body —
+// not real CSV — when the underlying query fails. Before the shared
+// streamExport helper, cards export bare-io.Copy'd the response, so this
+// JSON silently streamed to stdout as if it were CSV data, exit 0.
+func TestCardsExport_CSV_200WithJSONErrorBodyIsAQueryError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"error":"Unknown column 'bad_col' in 'field list'","error_type":"invalid-query"}`))
 	}))
 	defer srv.Close()
 
-	origURL, origKey := urlFlag, apiKeyFlag
-	urlFlag, apiKeyFlag = srv.URL, "test-key"
-	defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
-	cardsExportFormat = "csv"
-
-	origStdout, origStderr := os.Stdout, os.Stderr
-	rOut, wOut, _ := os.Pipe()
-	rErr, wErr, _ := os.Pipe()
-	os.Stdout, os.Stderr = wOut, wErr
-
-	runErr := cardsExportCmd.RunE(cardsExportCmd, []string{"53"})
-
-	wOut.Close()
-	wErr.Close()
-	os.Stdout, os.Stderr = origStdout, origStderr
-	stdoutBytes, _ := io.ReadAll(rOut)
-	stderrBytes, _ := io.ReadAll(rErr)
-
-	if runErr == nil {
+	stdout, stderr, err := runMbx(t, "cards", "export", "53", "--format", "csv", "--url", srv.URL, "--api-key", "k")
+	if err == nil {
 		t.Fatal("expected an error for a 200-with-JSON-error-body export response")
 	}
-	if len(stdoutBytes) != 0 {
-		t.Errorf("the JSON error body must NOT be streamed to stdout as if it were CSV, got: %q", stdoutBytes)
+	if stdout != "" {
+		t.Errorf("the JSON error body must NOT be streamed to stdout as if it were CSV, got: %q", stdout)
 	}
-	var envelopeLine string
-	for _, line := range strings.Split(string(stderrBytes), "\n") {
-		if strings.HasPrefix(line, `{"error"`) {
-			envelopeLine = line
-			break
-		}
+	var qe *queryError
+	if !errors.As(err, &qe) {
+		t.Fatalf("expected a *queryError, got %T: %v", err, err)
 	}
-	if envelopeLine == "" {
-		t.Fatalf("expected an A3 envelope line on stderr, got: %q", stderrBytes)
+	if qe.Kind != "unknown_column" || qe.Column != "bad_col" {
+		t.Errorf("unexpected queryError: %+v", qe)
 	}
-	if gjson.Get(envelopeLine, "error.kind").String() != "unknown_column" {
-		t.Errorf("expected kind=unknown_column, got: %s", envelopeLine)
+	lines := envelopeLines(stderr)
+	if len(lines) != 1 || gjson.Get(lines[0], "error.kind").String() != "unknown_column" {
+		t.Errorf("expected exactly one unknown_column envelope, got: %q", lines)
 	}
 }
 
@@ -227,5 +208,133 @@ func TestCardsExport_JSON_LegitCurlyBodyStreamsThroughUnchanged(t *testing.T) {
 	}
 	if string(stdoutBytes) != legitBody {
 		t.Errorf("legit '{'-leading body must stream through byte-identical, got: %q, want: %q", stdoutBytes, legitBody)
+	}
+}
+
+// TestCardsExecute_UnreachableDBHint_FailedBody pins the hint on the failure
+// shape a dead database actually has: HTTP 202 with status "failed" in the
+// body (the hint used to be added only for an HTTP-level error). The hint
+// shows in the human error and in the envelope.
+func TestCardsExecute_UnreachableDBHint_FailedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/card/53/query", "/api/dataset":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(deadDBBody))
+		case "/api/card/53":
+			_, _ = w.Write([]byte(`{"id":53,"database_id":35,"name":"funnel"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stdout, stderr, err := runMbx(t, "cards", "execute", "53", "--url", srv.URL, "--api-key", "k")
+	if err == nil {
+		t.Fatalf("expected an error, got stdout: %q", stdout)
+	}
+	if !strings.HasPrefix(err.Error(), "query error: Failed to create connection") ||
+		!strings.Contains(err.Error(), "card's database_id=35 unreachable") {
+		t.Errorf("expected the query error with the unreachable-DB hint, got: %v", err)
+	}
+	var qe *queryError
+	if !errors.As(err, &qe) {
+		t.Fatalf("expected a *queryError in the chain, got %T", err)
+	}
+	lines := envelopeLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly one envelope line, got %d: %q", len(lines), stderr)
+	}
+	if gjson.Get(lines[0], "error.kind").String() != "query_error" ||
+		!strings.Contains(gjson.Get(lines[0], "error.hint").String(), "database_id=35 unreachable") {
+		t.Errorf("unexpected envelope: %s", lines[0])
+	}
+}
+
+// TestCardsExecute_NoHintWhenDBIsHealthy_FailedBody is the negative case for
+// the 202-body path: the card's query failed but its database answers.
+func TestCardsExecute_NoHintWhenDBIsHealthy_FailedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/card/53/query":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(failedBody))
+		case "/api/card/53":
+			_, _ = w.Write([]byte(`{"id":53,"database_id":2}`))
+		case "/api/dataset":
+			_, _ = w.Write([]byte(datasetBody(1)))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	_, _, err := runMbx(t, "cards", "execute", "53", "--url", srv.URL, "--api-key", "k")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), "unreachable") {
+		t.Errorf("must not add the unreachable-DB hint when the DB probes healthy, got: %v", err)
+	}
+}
+
+// TestCardsExecute_RowCap pins `cards execute --rows`: the agent default of
+// 100 (it used to dump the whole result, up to 2,000 rows, in agent mode),
+// --rows 0 to lift it, an explicit --rows N, and no cap outside agent mode.
+// The cap is applied client-side, so nothing about it is sent to Metabase.
+func TestCardsExecute_RowCap(t *testing.T) {
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/card/53/query":
+			gotBody, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(datasetBody(150)))
+		case "/api/database":
+			_, _ = w.Write([]byte(`{"data":[{"id":2,"name":"Example Replica","engine":"mysql"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	base := []string{"cards", "execute", "53", "--url", srv.URL, "--api-key", "k"}
+
+	cases := []struct {
+		name     string
+		agent    bool
+		extra    []string
+		wantRows int
+		wantCap  int // 0 = no truncation marker
+	}{
+		{"agent default", true, nil, 100, 100},
+		{"agent --rows 0", true, []string{"--rows", "0"}, 150, 0},
+		{"agent --rows 10", true, []string{"--rows", "10"}, 10, 10},
+		{"agent --rows 150 (exact fit)", true, []string{"--rows", "150"}, 150, 0},
+		{"human default", false, nil, 150, 0},
+		{"human --rows 149", false, []string{"--rows", "149"}, 149, 149},
+	}
+	for _, tc := range cases {
+		setAgentMode(t, tc.agent)
+		stdout, _, err := runMbx(t, append(append([]string{}, base...), tc.extra...)...)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if n := len(gjson.Get(stdout, "rows").Array()); n != tc.wantRows {
+			t.Errorf("%s: returned %d rows, want %d", tc.name, n, tc.wantRows)
+		}
+		if n := gjson.Get(stdout, "row_count").Int(); n != int64(tc.wantRows) {
+			t.Errorf("%s: row_count = %d, want %d", tc.name, n, tc.wantRows)
+		}
+		if tc.wantCap == 0 {
+			if gjson.Get(stdout, "truncated").Exists() {
+				t.Errorf("%s: must not be marked truncated", tc.name)
+			}
+		} else if !gjson.Get(stdout, "truncated").Bool() || gjson.Get(stdout, "row_cap").Int() != int64(tc.wantCap) ||
+			gjson.Get(stdout, "row_cap_source").String() != "client" {
+			t.Errorf("%s: expected truncated/row_cap=%d/client", tc.name, tc.wantCap)
+		}
+		if gjson.GetBytes(gotBody, "constraints").Exists() {
+			t.Errorf("%s: the cap must not be sent to the card-query endpoint: %s", tc.name, gotBody)
+		}
 	}
 }

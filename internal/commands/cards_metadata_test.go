@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/nicolasacchi/mbx/internal/aliases"
+	"github.com/nicolasacchi/mbx/internal/client"
 )
 
 // TestCardsMetadata_PrimaryPath pins the happy path: GET
@@ -137,5 +139,64 @@ func TestCardsMetadata_ResolvesAlias(t *testing.T) {
 	})
 	if gotPath != "/api/card/342/query_metadata" {
 		t.Errorf("expected alias 'funnel' to resolve to card 342, got path %q", gotPath)
+	}
+}
+
+// TestMetadataFallback_OnlyOn404 pins that `cards metadata` and `tables get`
+// fall back to the plain endpoint only when query_metadata answers 404. Any
+// other failure (here: 403) is returned as is, with no second request — the
+// fallback used to fire on every error, hiding auth and network failures
+// behind whatever the plain endpoint then said.
+func TestMetadataFallback_OnlyOn404(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		metaPath  string
+		plainPath string
+	}{
+		{"cards metadata", []string{"cards", "metadata", "53"}, "/api/card/53/query_metadata", "/api/card/53"},
+		{"tables get", []string{"tables", "get", "53"}, "/api/table/53/query_metadata", "/api/table/53"},
+	}
+	for _, tc := range cases {
+		for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+			var paths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				if r.URL.Path == tc.metaPath {
+					w.WriteHeader(status)
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":53,"name":"plain"}`))
+			}))
+
+			stdout, _, err := runMbx(t, append(append([]string{}, tc.args...), "--url", srv.URL, "--api-key", "k")...)
+			srv.Close()
+
+			if status == http.StatusNotFound {
+				if err != nil {
+					t.Errorf("%s: a 404 must fall back to the plain endpoint, got: %v", tc.name, err)
+				}
+				if len(paths) != 2 || paths[1] != tc.plainPath {
+					t.Errorf("%s: expected query_metadata then %s, got: %v", tc.name, tc.plainPath, paths)
+				}
+				if gjson.Get(stdout, "name").String() != "plain" {
+					t.Errorf("%s: expected the plain body, got: %q", tc.name, stdout)
+				}
+				continue
+			}
+			var apiErr *client.APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != status {
+				t.Errorf("%s: expected the %d from query_metadata, got %T: %v", tc.name, status, err, err)
+			}
+			if got := exitCodeOf(err); got != 2 {
+				t.Errorf("%s: exit code = %d, want 2", tc.name, got)
+			}
+			if len(paths) != 1 {
+				t.Errorf("%s: a %d must not trigger the fallback, got requests: %v", tc.name, status, paths)
+			}
+			if stdout != "" {
+				t.Errorf("%s: expected no output, got: %q", tc.name, stdout)
+			}
+		}
 	}
 }
