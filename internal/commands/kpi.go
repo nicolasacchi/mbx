@@ -35,15 +35,16 @@ var ordiniKpiCmd = &cobra.Command{
                  created_at window over-counts ~2x by including unconfirmed
                  carts. Product-line GMV, EUR, excludes shipping/fees.
                  Replaces the dead google_analytics_measures JSON_EXTRACT
-                 recipe — that table has since been dropped.)
+                 recipe — that table has been dropped.)
   - window: the input window string
 
 Default --window 24h. Other examples: 1h, 6h, 3d, 7d, 30d.
 
-Runs against DB 2 (Production Example Replica) by default — that's
-where the ordini table lives — overridable via --database (e.g. "staging")
-for a non-prod replica with the same schema. The SQL is hard-coded and
-schema-correct so slash commands can stop hand-coding it.`,
+Runs against the project's default database (DB 2 unless configured) —
+where the ordini table is expected to live — overridable via --database
+(a numeric id or a named alias) for another database with the same schema.
+The SQL is hard-coded and schema-correct so slash commands can stop
+hand-coding it.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		c, creds, err := getClient()
 		if err != nil {

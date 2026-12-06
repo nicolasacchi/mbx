@@ -126,14 +126,15 @@ func runConfigDoctor(asJSON, require bool) error {
 	// Triaging network/timeout here first keeps that distinction honest.
 	if _, healthErr := c.Get(ctxBg(), "/api/health", nil); healthErr != nil {
 		remediation := "verify network connectivity to the Metabase host"
+		kind := kindOf(healthErr, "network")
 		var apiErr *client.APIError
-		if errors.As(healthErr, &apiErr) {
+		if kind == "network" && errors.As(healthErr, &apiErr) {
 			if hint := networkFailureHint(apiErr.URL); hint != "" {
 				remediation = hint
 			}
 		}
 		printDoctorResult(doctorResult{
-			Kind:        kindOf(healthErr, "network"),
+			Kind:        kind,
 			Message:     healthErr.Error(),
 			Remediation: remediation,
 			ConfigPath:  mustConfigPath(),
@@ -351,7 +352,7 @@ this is what makes that message true.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 		if configAddURLFlag == "" || configAddAPIKeyFlag == "" {
-			return fmt.Errorf("--url and --api-key are required")
+			return validationErrorf("--url and --api-key are required")
 		}
 		if err := validateConfigURLScheme(configAddURLFlag); err != nil {
 			return err

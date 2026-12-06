@@ -29,12 +29,14 @@ const metabaseServerRowCap = 2000
 
 var queryCmd = &cobra.Command{
 	Use:   "query <SQL>",
-	Short: "Run a native SQL query (default --database 2)",
+	Short: "Run a native SQL query (default: the project's default database)",
 	Long: `Execute a native SQL query against a Metabase database.
 
-Default --database 2 (Production Example Replica). Prefer the named alias
---database prod, because numeric ids can change. The ClickHouse DBs (35, 166)
-are retired and unreachable. Run "mbx databases list" to see all options.
+Runs against the project's default database (default_db in config.toml or
+MBX_DEFAULT_DB; 2 when neither is set) unless --database names another one.
+Prefer a named alias (--database prod) over a numeric id, because ids can
+change: aliases resolve live against the instance's database list. Run
+"mbx databases list" to see every database.
 
 Output by default is a simplified shape {columns, rows, row_count, running_ms,
 database_id}. Use --raw for the full Metabase response. Use --jq to filter,
@@ -67,9 +69,6 @@ aggregation.`,
 
 		if !queryNoLintFlag {
 			lintSQLForGotchas(db, sql)
-		}
-		if db == 1 {
-			fmt.Fprintln(os.Stderr, "warning: --database 1 does not exist on this Metabase instance (10 DBs live; run 'mbx databases list')")
 		}
 
 		// --csv routes through Metabase's real export endpoint (bypasses both

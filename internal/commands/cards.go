@@ -271,6 +271,13 @@ card in the local aliases store (~/.config/mbx/aliases.toml) the same way
 		if strings.TrimSpace(cardsCreateSQL) == "" {
 			return validationErrorf("--sql is required")
 		}
+		// Checked before the POST: a card created with an alias that cannot
+		// be stored is a write that can't be retried.
+		if cardsCreateAlias != "" {
+			if err := validateAliasName(cardsCreateAlias); err != nil {
+				return err
+			}
+		}
 		c, creds, err := getClient()
 		if err != nil {
 			return err

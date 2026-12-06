@@ -58,7 +58,8 @@ type Credentials struct {
 	Warnings []string
 
 	// Instance profile of the selected project (all empty when credentials
-	// come purely from flags/env with no project).
+	// come purely from flags/env with no project, or when the default
+	// project describes a different host than the resolved URL).
 	AuditDB    int                // MBX_AUDIT_DB or the project's audit_db; 0 = unset
 	DBAliases  map[string]DBAlias // named --database aliases
 	Gotchas    []Gotcha           // extra schema-gotcha lint entries; DB is always resolved (> 0)
@@ -284,6 +285,13 @@ func describeSource(source, envVar, flag string) string {
 // --api-key is explicit and never checked; a key-only source (METABASE_API_KEY
 // with no METABASE_URL) may pair with a URL from anywhere.
 //
+// default_db and the instance profile (audit_db, db_aliases, gotchas,
+// alias_seeds) follow the same idea: without --project, the default project's
+// values are applied only when the resolved URL is that project's url — they
+// describe that instance, not whichever host --url / METABASE_URL points at.
+// MBX_DEFAULT_DB and MBX_AUDIT_DB are ambient and apply regardless; an
+// explicit --project always applies its own.
+//
 // A malformed or unreadable config file is always an error, even when flags
 // or the environment could supply complete credentials.
 func LoadCredentials(urlFlag, apiKeyFlag, projectFlag string) (*Credentials, error) {
@@ -414,9 +422,22 @@ func LoadCredentials(urlFlag, apiKeyFlag, projectFlag string) (*Credentials, err
 	if err != nil {
 		return nil, err
 	}
+	// The implicit default project only lends its default_db and instance
+	// profile to the host it describes. Without --project the URL can come
+	// from --url or METABASE_URL; when that is another host than the default
+	// project's url, the project's database ids, aliases, gotchas and alias
+	// seeds describe a different Metabase and are left out (same comparison
+	// as the key pairing check above; the project's keys cannot be in use
+	// either, so it is shadowed entirely and no note is needed). An explicit
+	// --project is the caller naming the unit, so its settings always apply.
+	settings := proj
+	if !explicit && proj != nil && proj.URL != "" && trimURL(proj.URL) != creds.URL {
+		settings = nil
+	}
+
 	projDefaultDB, projAuditDB := 0, 0
-	if proj != nil {
-		projDefaultDB, projAuditDB = proj.DefaultDB, proj.AuditDB
+	if settings != nil {
+		projDefaultDB, projAuditDB = settings.DefaultDB, settings.AuditDB
 	}
 	if explicit {
 		// The named project is the unit: its ids beat ambient MBX_* values.
@@ -427,10 +448,10 @@ func LoadCredentials(urlFlag, apiKeyFlag, projectFlag string) (*Credentials, err
 		creds.AuditDB = firstPositive(envAuditDB, projAuditDB)
 	}
 
-	if proj != nil {
-		if len(proj.DBAliases) > 0 {
-			creds.DBAliases = make(map[string]DBAlias, len(proj.DBAliases))
-			for k, v := range proj.DBAliases {
+	if settings != nil {
+		if len(settings.DBAliases) > 0 {
+			creds.DBAliases = make(map[string]DBAlias, len(settings.DBAliases))
+			for k, v := range settings.DBAliases {
 				creds.DBAliases[k] = v
 			}
 		}
@@ -438,13 +459,13 @@ func LoadCredentials(urlFlag, apiKeyFlag, projectFlag string) (*Credentials, err
 		// MBX_DEFAULT_DB override, which re-points queries, not the schema
 		// the gotcha was written about.
 		gotchaDB := firstPositive(projDefaultDB, DefaultDatabase)
-		for _, g := range proj.Gotchas {
+		for _, g := range settings.Gotchas {
 			if g.DB == 0 {
 				g.DB = gotchaDB
 			}
 			creds.Gotchas = append(creds.Gotchas, g)
 		}
-		creds.AliasSeeds = append(creds.AliasSeeds, proj.AliasSeeds...)
+		creds.AliasSeeds = append(creds.AliasSeeds, settings.AliasSeeds...)
 	}
 
 	// W14 — enforce the scheme guard on every resolution path (flag, env,

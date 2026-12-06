@@ -569,6 +569,67 @@ func TestLoadCredentials_Profile(t *testing.T) {
 	}
 }
 
+// TestLoadCredentials_ProfileStaysWithItsHost pins that the implicit default
+// project lends default_db and its instance profile only to its own url: when
+// --url or METABASE_URL points at another host, that project's database ids,
+// aliases, gotchas and alias seeds describe a different Metabase and must not
+// be applied there. Ambient MBX_* ids still apply, and an explicit --project
+// is the caller naming the unit.
+func TestLoadCredentials_ProfileStaysWithItsHost(t *testing.T) {
+	cases := []struct {
+		name          string
+		env           map[string]string
+		urlFlag       string
+		keyFlag       string
+		project       string
+		wantURL       string
+		wantDefaultDB int
+		wantAudit     int
+		wantProfile   bool
+	}{
+		{name: "default project on its own url", wantURL: "https://prod.example", wantDefaultDB: 4, wantAudit: 69, wantProfile: true},
+		{name: "METABASE_URL repeats the project's url (trailing slash)", env: map[string]string{EnvURL: "https://prod.example/"},
+			wantURL: "https://prod.example", wantDefaultDB: 4, wantAudit: 69, wantProfile: true},
+		{name: "--url + --api-key to another host", urlFlag: "https://other.example", keyFlag: "flag-key",
+			wantURL: "https://other.example", wantDefaultDB: DefaultDatabase},
+		{name: "METABASE_URL + METABASE_API_KEY to another host", env: map[string]string{EnvURL: "https://other.example", EnvAPIKey: "env-key"},
+			wantURL: "https://other.example", wantDefaultDB: DefaultDatabase},
+		{name: "another host: ambient MBX_* ids still apply",
+			env:     map[string]string{EnvURL: "https://other.example", EnvAPIKey: "env-key", EnvDefaultDB: "9", EnvAuditDB: "70"},
+			wantURL: "https://other.example", wantDefaultDB: 9, wantAudit: 70},
+		{name: "explicit --project keeps its profile even with --url elsewhere", project: "production",
+			urlFlag: "https://tunnel.example", keyFlag: "flag-key",
+			wantURL: "https://tunnel.example", wantDefaultDB: 4, wantAudit: 69, wantProfile: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			writeConfig(t, profileConfig)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			c, err := LoadCredentials(tc.urlFlag, tc.keyFlag, tc.project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.URL != tc.wantURL {
+				t.Errorf("URL = %q, want %q", c.URL, tc.wantURL)
+			}
+			if c.DefaultDB != tc.wantDefaultDB {
+				t.Errorf("DefaultDB = %d, want %d", c.DefaultDB, tc.wantDefaultDB)
+			}
+			if c.AuditDB != tc.wantAudit {
+				t.Errorf("AuditDB = %d, want %d", c.AuditDB, tc.wantAudit)
+			}
+			gotProfile := len(c.DBAliases) != 0 || len(c.Gotchas) != 0 || len(c.AliasSeeds) != 0
+			if gotProfile != tc.wantProfile {
+				t.Errorf("profile applied = %v, want %v (aliases=%v gotchas=%v seeds=%v)",
+					gotProfile, tc.wantProfile, c.DBAliases, c.Gotchas, c.AliasSeeds)
+			}
+		})
+	}
+}
+
 // TestDBAlias_NameRegexp pins the matching contract consumers rely on: Name
 // is a Go regexp, case-insensitive, unanchored unless it anchors itself.
 func TestDBAlias_NameRegexp(t *testing.T) {

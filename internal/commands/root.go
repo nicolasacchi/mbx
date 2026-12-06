@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -52,12 +54,68 @@ func SetVersion(v string) { rootCmd.Version = v }
 // envelope is emitted: every failure prints a single {"error":{...}} JSON
 // line to stderr here, before main prints the human "error: ..." line.
 func Execute() error {
+	typeUsageErrorsOnce.Do(func() { typeUsageErrors(rootCmd) })
 	err := rootCmd.Execute()
 	if err == nil || errors.Is(err, client.ErrDryRun) {
 		return nil // ErrDryRun: --dry-run suppressed a write; the preview was printed
 	}
+	err = typedUnknownCommand(err)
 	writeErrorEnvelope(rootCmd.ErrOrStderr(), err)
 	return err
+}
+
+// --- usage errors -----------------------------------------------------------
+//
+// cobra reports a bad invocation — an unknown or malformed flag, the wrong
+// number of positional arguments, an unknown command — as a plain error,
+// which used to exit 1 with kind "client_error", indistinguishable from a
+// runtime failure. These three hooks turn them into *validationError (kind
+// "validation", exit 3) while keeping cobra's message.
+
+var typeUsageErrorsOnce sync.Once
+
+// asUsageError types an untyped cobra usage error as a validation error. An
+// error that already carries an exit code is left alone.
+func asUsageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var typed interface{ ExitCode() int }
+	if errors.As(err, &typed) {
+		return err
+	}
+	return &validationError{msg: err.Error()}
+}
+
+// typeUsageErrors walks the command tree once (Execute calls it before the
+// first run, after every init() has attached its subcommands) and wraps each
+// command's positional-argument validator. Flag-parse errors are typed by
+// the root's flag error func, which every subcommand inherits.
+func typeUsageErrors(cmd *cobra.Command) {
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return asUsageError(err) })
+	var wrap func(c *cobra.Command)
+	wrap = func(c *cobra.Command) {
+		if validate := c.Args; validate != nil {
+			c.Args = func(cc *cobra.Command, args []string) error {
+				return asUsageError(validate(cc, args))
+			}
+		}
+		for _, sub := range c.Commands() {
+			wrap(sub)
+		}
+	}
+	wrap(cmd)
+}
+
+// typedUnknownCommand types cobra's `unknown command "x" for "mbx"` error.
+// It is produced while cobra locates the command, before any validator or
+// hook of ours runs, so it can only be recognized here by its message.
+func typedUnknownCommand(err error) error {
+	var typed interface{ ExitCode() int }
+	if errors.As(err, &typed) || !strings.HasPrefix(err.Error(), "unknown command ") {
+		return err
+	}
+	return &validationError{msg: err.Error()}
 }
 
 func init() {
@@ -71,7 +129,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVar(&yesFlag, "yes", false, "Confirm destructive/write commands")
 	rootCmd.PersistentFlags().BoolVar(&yesFlag, "confirm", false, "Alias for --yes (confirm destructive/write commands)")
 	rootCmd.PersistentFlags().BoolVar(&dryRunFlag, "dry-run", false, "Preview a write command's request without sending it")
-	rootCmd.PersistentFlags().StringVar(&databaseFlag, "database", "", "Metabase database: prod|clickhouse|ops|internal|<numeric id> (default: project default, DB 2). Named aliases resolve live against GET /api/database.")
+	rootCmd.PersistentFlags().StringVar(&databaseFlag, "database", "", "Metabase database: prod|clickhouse|ops|internal, an alias from the project's db_aliases, or a numeric id (default: project default, DB 2). Named aliases resolve live against GET /api/database.")
 	rootCmd.PersistentFlags().BoolVar(&compactFlag, "compact", false, "Force compact JSON output (auto when CLAUDECODE=1)")
 	rootCmd.PersistentFlags().BoolVar(&timingFlag, "timing", false, "Log HTTP wall + server timing to stderr")
 
@@ -101,6 +159,7 @@ func getClient() (*client.Client, *config.Credentials, error) {
 		return nil, nil, err
 	}
 	printCredentialNotes(creds) // each creds.Warnings entry -> stderr "note: ..."
+	useGotchaProfile(creds)     // bind the schema-gotcha table to this instance
 	if verboseFlag {
 		client.SetVerboseDest(os.Stderr)
 	}
@@ -110,7 +169,7 @@ func getClient() (*client.Client, *config.Credentials, error) {
 	output.SetCompact(compactFlag || agentMode())
 	timeout, err := time.ParseDuration(timeoutFlag)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid --timeout %q: %w", timeoutFlag, err)
+		return nil, nil, validationErrorf("invalid --timeout %q: %v", timeoutFlag, err)
 	}
 	c := client.New(creds.URL, creds.APIKey, creds.WriteAPIKey, verboseFlag, timeout)
 	if timingFlag {
@@ -127,18 +186,28 @@ func getClient() (*client.Client, *config.Credentials, error) {
 //
 // Numeric ids — including the unset→default case and the legacy "0" spelling
 // of "use the default" — resolve without a network round-trip and echo bare
-// ("database: 2"). Named aliases (prod/clickhouse/ops/internal) fetch
-// GET /api/database live (cached for the process, see dbalias.go) to match
-// on engine+name rather than a hardcoded id, so a retired/renamed DB fails
-// closed with "alias not found"
-// instead of silently resolving to a stale id.
+// ("database: 2"). Named aliases (the built-in prod/clickhouse/ops/internal
+// plus the project's db_aliases) fetch GET /api/database live (cached for
+// the process, see dbalias.go) to match on engine+name rather than a
+// hardcoded id, so a retired/renamed DB fails closed with "alias not found"
+// — and a pattern matching several databases with "ambiguous" — instead of
+// silently resolving to a stale or arbitrary id.
 func resolveDB(c *client.Client, creds *config.Credentials) (int, error) {
-	id, name, err := resolveDBValue(c, creds, databaseFlag)
+	entry, err := resolveDBTarget(c, creds)
+	return entry.ID, err
+}
+
+// resolveDBTarget is resolveDB for a caller that also wants what resolution
+// learned about the database for free: Name and Engine are set when a named
+// alias was used (the live listing was fetched anyway), empty for a numeric
+// id.
+func resolveDBTarget(c *client.Client, creds *config.Credentials) (dbEntry, error) {
+	entry, err := resolveDBEntry(c, creds, databaseFlag)
 	if err != nil {
-		return 0, err
+		return dbEntry{}, err
 	}
-	echoResolvedDB(id, name)
-	return id, nil
+	echoResolvedDB(entry.ID, entry.Name)
+	return entry, nil
 }
 
 // resolveDBValue is resolveDB's core, split out so callers with special
@@ -147,17 +216,19 @@ func resolveDB(c *client.Client, creds *config.Credentials) (int, error) {
 // package-level databaseFlag var. name is "" when resolution didn't need
 // (or couldn't cheaply get) a live listing — callers echo bare in that case.
 func resolveDBValue(c *client.Client, creds *config.Credentials, raw string) (id int, name string, err error) {
+	entry, err := resolveDBEntry(c, creds, raw)
+	return entry.ID, entry.Name, err
+}
+
+// resolveDBEntry resolves one raw --database value, without echoing.
+func resolveDBEntry(c *client.Client, creds *config.Credentials, raw string) (dbEntry, error) {
 	if raw == "" || raw == "0" {
-		return creds.DefaultDB, "", nil
+		return dbEntry{ID: creds.DefaultDB}, nil
 	}
 	if n, ok := aliases.ParseInt(raw); ok {
-		return n, "", nil
+		return dbEntry{ID: n}, nil
 	}
-	entry, err := resolveDBAliasLive(c, raw)
-	if err != nil {
-		return 0, "", err
-	}
-	return entry.ID, entry.Name, nil
+	return resolveDBAliasLive(c, creds, raw)
 }
 
 // echoResolvedDB prints "database: <id> (<name>)" to stderr — bare id when

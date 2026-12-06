@@ -14,14 +14,19 @@ import (
 
 	"github.com/nicolasacchi/mbx/internal/aliases"
 	"github.com/nicolasacchi/mbx/internal/client"
+	"github.com/nicolasacchi/mbx/internal/config"
 	"github.com/nicolasacchi/mbx/internal/output"
 )
 
-// Seed names — saved questions the original deployment referenced most
-// often. `mbx aliases sync` resolves them against the live API by name and
-// records ID + database_id.
+// Built-in seed names — saved questions the original deployment referenced
+// most often. `mbx aliases sync` resolves them against the live API by name
+// and records ID + database_id.
 // Seeds are NOT card IDs — they're search queries used during sync. The
 // resulting aliases.toml is user-editable.
+//
+// A project's [[alias_seeds]] in config.toml replace this list wholesale
+// (see syncSeeds): an instance with its own saved questions lists its own
+// seeds instead of inheriting these.
 //
 // "gmv-by-product" was removed from the seed list (W4): the card is broken
 // in Metabase — it queries the now-dropped google_analytics_measures table
@@ -40,6 +45,30 @@ var aliasSeeds = []aliasSeed{
 type aliasSeed struct {
 	Alias  string
 	Search string
+}
+
+// syncSeeds is the seed list `aliases sync` walks: the selected project's
+// alias_seeds when it has any, else the built-in list.
+func syncSeeds(creds *config.Credentials) []aliasSeed {
+	if creds == nil || len(creds.AliasSeeds) == 0 {
+		return aliasSeeds
+	}
+	seeds := make([]aliasSeed, 0, len(creds.AliasSeeds))
+	for _, s := range creds.AliasSeeds {
+		seeds = append(seeds, aliasSeed{Alias: s.Alias, Search: s.Search})
+	}
+	return seeds
+}
+
+// validateAliasName rejects an alias the store cannot file: it keys aliases
+// by slug (lowercase, hyphenated), so a name with nothing sluggable in it
+// ("---", "!!", " ") would land under the empty key — an entry no lookup can
+// ever reach.
+func validateAliasName(name string) error {
+	if aliases.Slug(name) == "" {
+		return validationErrorf("invalid alias %q: it needs at least one letter or digit (aliases are stored lowercase and hyphenated)", name)
+	}
+	return nil
 }
 
 var aliasesCmd = &cobra.Command{
@@ -96,6 +125,9 @@ written to, and leaves the file untouched.`,
 		if aliasesSetCardID <= 0 {
 			return &validationError{msg: "--card-id is required and must be a positive integer"}
 		}
+		if err := validateAliasName(args[0]); err != nil {
+			return err
+		}
 		store, err := aliases.Load()
 		if err != nil {
 			return err
@@ -131,10 +163,13 @@ written to, and leaves the file untouched.`,
 var aliasesSyncCmd = &cobra.Command{
 	Use:   "sync",
 	Short: "Refresh aliases from live Metabase /api/search",
-	Long: `Walks the seed list (orders-by-product, minsan-by-product, funnel,
-cr-desktop) and resolves each to the current best-match card via the
-Metabase /api/search?models=card endpoint. Writes the result to
+	Long: `Walks the seed list and resolves each seed to the current best-match
+card via the Metabase /api/search?models=card endpoint. Writes the result to
 ~/.config/mbx/aliases.toml.
+
+The seed list is the project's [[alias_seeds]] entries (alias + search) from
+config.toml when it has any; otherwise the built-in list (orders-by-product,
+minsan-by-product, funnel, cr-desktop).
 
 Aliases not found in search are skipped with a stderr warning. Existing aliases
 not in the seed list are preserved (you can hand-edit aliases.toml to add more).
@@ -142,7 +177,7 @@ not in the seed list are preserved (you can hand-edit aliases.toml to add more).
 --dry-run still runs the (read-only) searches and prints what each alias
 would resolve to, but leaves aliases.toml untouched.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		c, _, err := getClient()
+		c, creds, err := getClient()
 		if err != nil {
 			return err
 		}
@@ -152,6 +187,7 @@ would resolve to, but leaves aliases.toml untouched.`,
 		}
 
 		now := time.Now().UTC().Format(time.RFC3339)
+		seeds := syncSeeds(creds)
 
 		// Parallelise the per-seed search + /api/card/:id lookup. Each seed
 		// makes 2 sequential HTTP calls; with errgroup.SetLimit(5) all five
@@ -160,8 +196,13 @@ would resolve to, but leaves aliases.toml untouched.`,
 		g.SetLimit(5)
 		var mu sync.Mutex
 		var updated, skipped int
-		for _, seed := range aliasSeeds {
+		for _, seed := range seeds {
 			seed := seed
+			if err := validateAliasName(seed.Alias); err != nil {
+				fmt.Fprintf(os.Stderr, "aliases sync: skipping seed — %v\n", err)
+				skipped++
+				continue
+			}
 			g.Go(func() error {
 				a, ok := resolveSeed(c, seed, now)
 				mu.Lock()

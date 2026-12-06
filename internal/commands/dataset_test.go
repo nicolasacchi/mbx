@@ -143,7 +143,7 @@ func TestSchema_FailedBodyIsAnError(t *testing.T) {
 func TestActivityRecent_FailedBodyIsAnError(t *testing.T) {
 	srv := failedDatasetServer(t, `{"status":"failed","error":"ERROR: relation \"query_execution\" does not exist","error_type":"invalid-query"}`)
 
-	stdout, stderr, err := runMbx(t, "activity", "recent", "--url", srv.URL, "--api-key", "k")
+	stdout, stderr, err := runMbx(t, "activity", "recent", "--database", "60", "--url", srv.URL, "--api-key", "k")
 	if err == nil {
 		t.Fatalf("expected an error, got stdout: %q", stdout)
 	}
@@ -154,7 +154,7 @@ func TestActivityRecent_FailedBodyIsAnError(t *testing.T) {
 	if !errors.As(err, &qe) {
 		t.Fatalf("expected a *queryError, got %T: %v", err, err)
 	}
-	if qe.Kind != "invalid_query" || qe.DB != auditDB {
+	if qe.Kind != "invalid_query" || qe.DB != 60 {
 		t.Errorf("unexpected queryError: %+v", qe)
 	}
 	if got := exitCodeOf(err); got != 3 {

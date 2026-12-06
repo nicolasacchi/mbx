@@ -144,7 +144,7 @@ agentic loops. --dry-run prints the would-be POST body without sending it.
 Uses MBX_WRITE_API_KEY if set, otherwise falls back to METABASE_API_KEY.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if strings.TrimSpace(dashboardCreateName) == "" {
-			return fmt.Errorf("--name is required")
+			return validationErrorf("--name is required")
 		}
 		c, _, err := getClient()
 		if err != nil {

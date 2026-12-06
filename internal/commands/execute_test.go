@@ -317,11 +317,13 @@ func TestBuildErrorEnvelope_Classification(t *testing.T) {
 	}
 }
 
-// TestBuildErrorEnvelope_SandboxHint pins the W7 sandbox hint: a
-// network-class *client.APIError whose URL targets sandboxAgentHost carries
-// a hint naming dangerouslyDisableSandbox; any other host gets none (it
-// would misdirect the reader). Exercised as a unit test because the real
-// failure depends on the caller's sandbox.
+// TestBuildErrorEnvelope_SandboxHint pins the sandbox hint: in agent mode, a
+// network-class *client.APIError against a non-local host carries a hint
+// naming dangerouslyDisableSandbox and that host — whichever host it is,
+// taken from the failed request's URL. A local host gets none (it is never
+// behind a sandbox allowlist), and outside agent mode nothing does (there is
+// no sandbox to blame). Exercised as a unit test because the real failure
+// depends on the caller's sandbox.
 func TestBuildErrorEnvelope_SandboxHint(t *testing.T) {
 	dialErr := func(url string) error {
 		return fmt.Errorf("max retries exceeded: %w", &client.APIError{
@@ -331,22 +333,64 @@ func TestBuildErrorEnvelope_SandboxHint(t *testing.T) {
 		})
 	}
 
-	env := buildErrorEnvelope(withDB(dialErr("https://"+sandboxAgentHost+"/api/dataset"), 2))
-	if env.Kind != "network" {
-		t.Fatalf("kind = %q, want network", env.Kind)
+	setAgentMode(t, true)
+	for _, host := range []string{"metabase.example.com", "bi.internal.example.org"} {
+		env := buildErrorEnvelope(withDB(dialErr("https://"+host+"/api/dataset"), 2))
+		if env.Kind != "network" {
+			t.Fatalf("kind = %q, want network", env.Kind)
+		}
+		if !strings.Contains(env.Hint, "dangerouslyDisableSandbox") || !strings.Contains(env.Hint, host) {
+			t.Errorf("expected the hint to name dangerouslyDisableSandbox and %s, got: %q", host, env.Hint)
+		}
+		if env.DB != 2 {
+			t.Errorf("db = %d, want 2", env.DB)
+		}
 	}
-	if !strings.Contains(env.Hint, "dangerouslyDisableSandbox") || !strings.Contains(env.Hint, sandboxAgentHost) {
-		t.Errorf("expected the hint to name dangerouslyDisableSandbox and the host, got: %q", env.Hint)
-	}
-	if env.DB != 2 {
-		t.Errorf("db = %d, want 2", env.DB)
+	// The hint names the host only — not the port, path or scheme.
+	if env := buildErrorEnvelope(dialErr("https://Metabase.Example.com:8443/api/dataset")); !strings.Contains(env.Hint, "reaching metabase.example.com —") {
+		t.Errorf("expected the bare lower-cased host in the hint, got: %q", env.Hint)
 	}
 
-	env = buildErrorEnvelope(dialErr("https://localhost:9/api/dataset"))
+	for _, local := range []string{"https://localhost:9/api/dataset", "http://127.0.0.1:3000/api/dataset", "http://[::1]:3000/api/dataset", "http://LOCALHOST/api/dataset"} {
+		env := buildErrorEnvelope(dialErr(local))
+		if env.Kind != "network" {
+			t.Fatalf("%s: kind = %q, want network", local, env.Kind)
+		}
+		if env.Hint != "" {
+			t.Errorf("%s: expected no sandbox hint for a local host, got: %q", local, env.Hint)
+		}
+	}
+
+	// A non-network failure against the same host is not a sandbox problem.
+	if env := buildErrorEnvelope(&client.APIError{StatusCode: 500, Method: "POST", URL: "https://metabase.example.com/api/dataset"}); env.Hint != "" {
+		t.Errorf("expected no sandbox hint for a server error, got: %q", env.Hint)
+	}
+
+	setAgentMode(t, false)
+	env := buildErrorEnvelope(dialErr("https://metabase.example.com/api/dataset"))
 	if env.Kind != "network" {
 		t.Fatalf("kind = %q, want network", env.Kind)
 	}
 	if env.Hint != "" {
-		t.Errorf("expected no hint for another host, got: %q", env.Hint)
+		t.Errorf("expected no sandbox hint outside agent mode, got: %q", env.Hint)
+	}
+}
+
+// TestNetworkFailureHint covers the helper directly, including input it
+// cannot make sense of.
+func TestNetworkFailureHint(t *testing.T) {
+	setAgentMode(t, true)
+	for _, raw := range []string{"", "://bad", "/api/health", "http://localhost:3000"} {
+		if got := networkFailureHint(raw); got != "" {
+			t.Errorf("networkFailureHint(%q) = %q, want none", raw, got)
+		}
+	}
+	if got := networkFailureHint("https://metabase.example.com"); !strings.Contains(got, "metabase.example.com") {
+		t.Errorf("expected a hint naming the host, got %q", got)
+	}
+	t.Setenv("MBX_AGENT_MODE", "")
+	t.Setenv("CLAUDECODE", "1")
+	if got := networkFailureHint("https://metabase.example.com"); got == "" {
+		t.Error("CLAUDECODE=1 is agent mode too: expected a hint")
 	}
 }
