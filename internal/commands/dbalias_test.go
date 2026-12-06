@@ -117,7 +117,7 @@ func TestMatchDBAlias_BuiltinsAreGeneric(t *testing.T) {
 		{"ops", dbEntry{ID: 1, Name: "Operations Acme Replica", Engine: "mysql"}, true},
 		{"ops", dbEntry{ID: 1, Name: "Production Acme Replica", Engine: "mysql"}, false},
 		{"clickhouse", dbEntry{ID: 1, Name: "ClickHouse Analytics", Engine: "clickhouse"}, true},
-		{"clickhouse", dbEntry{ID: 1, Name: "Clickhouse", Engine: "clickhouse"}, true},
+		{"clickhouse", dbEntry{ID: 1, Name: "Clickhouse Analytics Historic", Engine: "clickhouse"}, false},
 		{"clickhouse", dbEntry{ID: 1, Name: "Events", Engine: "clickhouse"}, false},
 		{"clickhouse", dbEntry{ID: 1, Name: "ClickHouse Analytics", Engine: "mysql"}, false},
 		{"internal", dbEntry{ID: 1, Name: "Metabase Internal DB", Engine: "postgres"}, true},
@@ -198,7 +198,7 @@ func TestMatchDBAlias_ConfiguredAliases(t *testing.T) {
 
 	for alias, wantID := range map[string]int{
 		"prod":       9,  // the built-in pattern alone would be ambiguous (2 and 9)
-		"clickhouse": 31, // the built-in pattern alone would be ambiguous (31 and 32)
+		"clickhouse": 31, // configured pattern has no engine; still resolves to the one exact name
 		"warehouse":  40,
 		"WAREHOUSE":  40,
 		"app":        41,
@@ -213,8 +213,9 @@ func TestMatchDBAlias_ConfiguredAliases(t *testing.T) {
 		}
 	}
 
-	// Sanity: without the profile the same listing is ambiguous for both.
-	for _, alias := range []string{"prod", "clickhouse"} {
+	// Sanity: without the profile the same listing is ambiguous for prod (the
+	// built-in clickhouse pattern is the exact name, so it stays unambiguous).
+	for _, alias := range []string{"prod"} {
 		if _, err := builtinAliasSet(t).match(alias, dbs); err == nil || !strings.Contains(err.Error(), "ambiguous") {
 			t.Errorf("%q without the profile: expected an ambiguity error, got %v", alias, err)
 		}

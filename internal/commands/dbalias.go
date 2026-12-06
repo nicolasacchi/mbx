@@ -48,13 +48,13 @@ func (p dbAliasPattern) matches(d dbEntry) bool {
 // builtinDBAliases is deliberately NOT an alias→id map — see the package
 // doc comment above — and deliberately generic: the patterns describe a
 // common naming convention ("Production <anything> Replica", "ClickHouse
-// <anything>", Metabase's own "Metabase Internal DB"), not one instance's
+// Analytics", Metabase's own "Metabase Internal DB"), not one instance's
 // display names. An instance whose names differ, or where a pattern matches
 // more than one database, pins the alias under
 // [projects.<name>.db_aliases.<alias>] in config.toml (see newDBAliasSet).
 var builtinDBAliases = map[string]dbAliasPattern{
 	"prod":       {engine: "mysql", name: regexp.MustCompile(`(?i)^production\b.*\breplica$`)},
-	"clickhouse": {engine: "clickhouse", name: regexp.MustCompile(`(?i)^clickhouse\b.*`)},
+	"clickhouse": {engine: "clickhouse", name: regexp.MustCompile(`(?i)^clickhouse\s+analytics$`)},
 	"ops":        {engine: "mysql", name: regexp.MustCompile(`(?i)^operations\b.*\breplica$`)},
 	"internal":   {engine: "postgres", name: regexp.MustCompile(`(?i)^metabase\s+internal\s+db$`)},
 }
