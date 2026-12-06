@@ -130,6 +130,7 @@ func getClient() (*client.Client, *config.Credentials, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	printCredentialNotes(creds) // each creds.Warnings entry -> stderr "note: ..."
 	if verboseFlag {
 		client.SetVerboseDest(os.Stderr)
 	}

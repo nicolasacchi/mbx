@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/tidwall/gjson"
@@ -33,8 +35,9 @@ human-readable stderr preamble (URL / key / default DB lines), for clean
 piping into scripts.
 
 The object carries "ok": true/false and, on failure, "kind" (e.g.
-"auth_missing", "auth_failed", "not_authorized") plus a one-line
-"remediation" or "message".
+"auth_missing", "auth_failed", "not_authorized", or "config_error" for a
+malformed config file, an unknown --project, or a key that would be sent to
+a URL it was not configured for) plus a one-line "remediation" or "message".
 
 --require promotes the permission-group probe (normally advisory — reported
 but not fatal, since not every key needs group-list access) to a hard
@@ -99,7 +102,7 @@ func runConfigDoctor(asJSON, require bool) error {
 		printDoctorResult(doctorResult{
 			Kind:        kindOf(err, "config_error"),
 			Message:     err.Error(),
-			Remediation: "check --project/--timeout/--url/--api-key and the config file",
+			Remediation: configRemediation(err),
 			ConfigPath:  mustConfigPath(),
 		})
 		return err
@@ -218,24 +221,101 @@ func runConfigDoctor(asJSON, require bool) error {
 
 var configShowCmd = &cobra.Command{
 	Use:   "show",
-	Short: "Print resolved credentials (key redacted)",
+	Short: "Print resolved credentials (keys redacted) and where each came from",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		creds, err := config.LoadCredentials(urlFlag, apiKeyFlag, projectFlag)
 		if err != nil {
 			return err
 		}
 		out := map[string]any{
-			"url":           creds.URL,
-			"api_key":       redact(creds.APIKey),
-			"write_api_key": redact(creds.WriteAPIKey),
-			"default_db":    creds.DefaultDB,
-			"has_write_key": creds.WriteAPIKey != "",
-			"config_path":   mustConfigPath(),
+			"url":            creds.URL,
+			"url_source":     creds.URLSource,
+			"api_key":        redact(creds.APIKey),
+			"api_key_source": creds.APIKeySource,
+			"write_api_key":  redact(creds.WriteAPIKey),
+			"default_db":     creds.DefaultDB,
+			"has_write_key":  creds.WriteAPIKey != "",
+			"project":        creds.ProjectName,
+			"config_path":    mustConfigPath(),
+		}
+		if creds.WriteAPIKeySource != "" {
+			out["write_api_key_source"] = creds.WriteAPIKeySource
+		}
+		if len(creds.Warnings) > 0 {
+			out["warnings"] = creds.Warnings
+		}
+		if profile := profileSummary(creds); profile != nil {
+			out["profile"] = profile
 		}
 		marshaled, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(marshaled))
 		return nil
 	},
+}
+
+// profileSummary is the selected project's instance profile as `config show`
+// reports it: enough to confirm the profile was picked up without dumping
+// every gotcha hint. nil when no profile field is set.
+func profileSummary(creds *config.Credentials) map[string]any {
+	if creds.AuditDB == 0 && len(creds.DBAliases) == 0 && len(creds.Gotchas) == 0 && len(creds.AliasSeeds) == 0 {
+		return nil
+	}
+	aliases := make([]string, 0, len(creds.DBAliases))
+	for name := range creds.DBAliases {
+		aliases = append(aliases, name)
+	}
+	sort.Strings(aliases)
+	return map[string]any{
+		"audit_db":    creds.AuditDB,
+		"db_aliases":  aliases,
+		"gotchas":     len(creds.Gotchas),
+		"alias_seeds": len(creds.AliasSeeds),
+	}
+}
+
+// configRemediation is `config doctor`'s one-line fix for a getClient()
+// failure that is not "no credentials": specific for the typed config
+// errors, generic for everything else (malformed --timeout, bad URL scheme).
+func configRemediation(err error) string {
+	var ce *config.ConfigError
+	if errors.As(err, &ce) {
+		switch ce.Reason {
+		case config.ReasonConfigFile, config.ReasonInvalidProfile:
+			return "fix the config file (see config_path), or move it aside and re-create it with 'mbx config add'"
+		case config.ReasonNoConfigFile, config.ReasonUnknownProject, config.ReasonIncompleteProject:
+			return "check the --project name / default_project against the config file, or add the project with 'mbx config add <name> --url <url> --api-key <key>'"
+		case config.ReasonCredentialMismatch:
+			return "take URL and key from one source: use --project <name>, pass --url and --api-key together, or unset the conflicting METABASE_* variable"
+		case config.ReasonInvalidEnv:
+			return "set the variable to a positive integer database id, or unset it"
+		}
+	}
+	return "check --project/--timeout/--url/--api-key and the config file"
+}
+
+// credentialNotes de-duplicates the notes getClient prints: getClient runs
+// more than once per invocation (the prewarm goroutine, then the command
+// itself) and the same note twice is just noise.
+var credentialNotes struct {
+	sync.Mutex
+	seen map[string]bool
+}
+
+// printCredentialNotes writes each of creds.Warnings to stderr as
+// "note: ...", once per process.
+func printCredentialNotes(creds *config.Credentials) {
+	credentialNotes.Lock()
+	defer credentialNotes.Unlock()
+	for _, w := range creds.Warnings {
+		if credentialNotes.seen[w] {
+			continue
+		}
+		if credentialNotes.seen == nil {
+			credentialNotes.seen = map[string]bool{}
+		}
+		credentialNotes.seen[w] = true
+		fmt.Fprintf(os.Stderr, "note: %s\n", w)
+	}
 }
 
 var configPathCmd = &cobra.Command{
@@ -259,6 +339,11 @@ var configAddCmd = &cobra.Command{
 	Short: "Add a named project to ~/.config/mbx/config.toml",
 	Long: `Writes a [projects.<name>] block to the config file (atomic save, mode
 0600). The first project added becomes default_project automatically.
+
+Re-adding an existing project replaces its url, keys and default_db only;
+hand-written profile fields (audit_db, db_aliases, gotchas, alias_seeds) are
+kept. With --dry-run, prints what would be written (keys redacted) and
+leaves the file untouched.
 
 NoCredentialsError's remediation has pointed at this command since v0.1;
 this is what makes that message true.`,
@@ -285,6 +370,33 @@ this is what makes that message true.`,
 			WriteAPIKey: configAddWriteAPIKeyFlag,
 			DefaultDB:   configAddDefaultDBFlag,
 		})
+
+		// --dry-run is the global flag the HTTP client enforces for API
+		// writes; this write goes to a local file and never reaches the
+		// client, so it has to be honoured here.
+		if dryRunFlag {
+			action := "add"
+			if replaced {
+				action = "replace"
+			}
+			proj := cfg.Projects[name]
+			preview := map[string]any{
+				"dry_run":       true,
+				"action":        action,
+				"project":       name,
+				"url":           proj.URL,
+				"api_key":       redact(proj.APIKey),
+				"write_api_key": redact(proj.WriteAPIKey),
+				"default_db":    proj.DefaultDB,
+				"set_default":   isFirst,
+				"config_path":   mustConfigPath(),
+			}
+			marshaled, _ := json.MarshalIndent(preview, "", "  ")
+			fmt.Fprintln(cmd.OutOrStdout(), string(marshaled))
+			fmt.Fprintf(os.Stderr, "--dry-run: would %s project %q in %s, no changes made\n", action, name, mustConfigPath())
+			return nil
+		}
+
 		if err := config.Save(cfg); err != nil {
 			return err
 		}
@@ -292,7 +404,7 @@ this is what makes that message true.`,
 		path, _ := config.Path()
 		switch {
 		case replaced:
-			fmt.Fprintf(os.Stderr, "wrote %s — replaced existing project %q\n", path, name)
+			fmt.Fprintf(os.Stderr, "wrote %s — replaced url/keys/default_db of existing project %q\n", path, name)
 		case isFirst:
 			fmt.Fprintf(os.Stderr, "wrote %s — project %q added and set as default\n", path, name)
 		default:
@@ -302,19 +414,27 @@ this is what makes that message true.`,
 	},
 }
 
-// addProjectToConfig inserts/replaces a named project entry, setting it as
-// the default project when the config had none yet. Split out from RunE so
-// it's testable without cobra flag plumbing. Returns isFirst (this was the
-// first project ever added) and replaced (name already existed — the
-// existing entry was silently overwritten before; the caller now reports
-// this honestly instead of always saying "added"). The two are mutually
-// exclusive: a first-ever project can't already exist.
+// addProjectToConfig inserts a named project entry — or, when the name
+// already exists, replaces its url / keys / default_db while keeping the
+// hand-written instance profile (audit_db, db_aliases, gotchas, alias_seeds),
+// which `config add` has no flags for and used to wipe along with the rest of
+// the block. Sets the project as default when the config had none yet. Split
+// out from RunE so it's testable without cobra flag plumbing. Returns isFirst
+// (this was the first project ever added) and replaced (name already existed,
+// so the caller can report that honestly instead of always saying "added").
+// The two are mutually exclusive: a first-ever project can't already exist.
 func addProjectToConfig(cfg *config.Config, name string, proj config.Project) (isFirst, replaced bool) {
 	if cfg.Projects == nil {
 		cfg.Projects = map[string]config.Project{}
 	}
 	isFirst = len(cfg.Projects) == 0
-	_, replaced = cfg.Projects[name]
+	existing, replaced := cfg.Projects[name]
+	if replaced {
+		proj.AuditDB = existing.AuditDB
+		proj.DBAliases = existing.DBAliases
+		proj.Gotchas = existing.Gotchas
+		proj.AliasSeeds = existing.AliasSeeds
+	}
 	cfg.Projects[name] = proj
 	if isFirst {
 		cfg.DefaultProject = name
