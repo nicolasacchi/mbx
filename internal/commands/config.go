@@ -127,6 +127,9 @@ func runConfigDoctor(asJSON, require bool) error {
 	if _, healthErr := c.Get(ctxBg(), "/api/health", nil); healthErr != nil {
 		remediation := "verify network connectivity to the Metabase host"
 		kind := kindOf(healthErr, "network")
+		if kind == "redirect_refused" {
+			remediation = "the configured URL redirects elsewhere — set the Metabase URL to its final location (the error message names it)"
+		}
 		var apiErr *client.APIError
 		if kind == "network" && errors.As(healthErr, &apiErr) {
 			if hint := networkFailureHint(apiErr.URL); hint != "" {
@@ -294,9 +297,9 @@ func configRemediation(err error) string {
 	return "check --project/--timeout/--url/--api-key and the config file"
 }
 
-// credentialNotes de-duplicates the notes getClient prints: getClient runs
-// more than once per invocation (the prewarm goroutine, then the command
-// itself) and the same note twice is just noise.
+// credentialNotes de-duplicates the notes getClient prints: a command can
+// build its client more than once in one process, and the same note twice
+// is just noise.
 var credentialNotes struct {
 	sync.Mutex
 	seen map[string]bool

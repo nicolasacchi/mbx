@@ -391,6 +391,18 @@ set, otherwise falls back to METABASE_API_KEY.`,
 			return withHint(err, putFailureHint(err, dashID))
 		}
 
+		// A 2xx whose body is not JSON is not Metabase answering (a login or
+		// proxy page, typically): the write may never have reached it, and
+		// the post-write check below cannot run on it. Not a success.
+		if !json.Valid(putResp) {
+			return &queryError{
+				Kind: kindUnexpectedResponse,
+				Message: fmt.Sprintf("PUT /api/dashboard/%d answered 2xx with a body that is not valid JSON (%d bytes — a login or proxy page may be answering in Metabase's place); the write may not have been applied",
+					dashID, len(putResp)),
+				Hint: fmt.Sprintf("check 'mbx dashboards cards %d' before re-running add-card, or the card may be attached twice", dashID),
+			}
+		}
+
 		// Post-write check: when the response carries the resulting
 		// dashcards, every id that existed before must still be there. One
 		// that isn't means this PUT (racing an edit between the read and

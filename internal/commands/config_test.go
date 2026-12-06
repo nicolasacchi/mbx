@@ -533,7 +533,7 @@ func TestRunConfigDoctor_ConfigErrors(t *testing.T) {
 
 // TestGetClient_PrintsCredentialNotesOnce pins the stderr side of
 // Credentials.Warnings: getClient prints each as "note: ...", and only once
-// per process even though it runs twice per invocation (prewarm + command).
+// per process even when getClient runs more than once.
 func TestGetClient_PrintsCredentialNotesOnce(t *testing.T) {
 	isolateConfigEnv(t)
 	writeRawConfig(t, "default_project = \"production\"\n"+

@@ -1033,3 +1033,36 @@ func TestDashboardsSubscriptions_EmptyListExitsZero(t *testing.T) {
 		t.Errorf("expected an empty JSON array, got: %q", body)
 	}
 }
+
+// TestDashboardsAddCard_NonJSONPutResponse_IsNotSuccess: a 2xx PUT response
+// that is not JSON (a login/proxy page) must not be reported as a completed
+// write — the post-write check cannot run on it.
+func TestDashboardsAddCard_NonJSONPutResponse_IsNotSuccess(t *testing.T) {
+	resetAddCardFlags(t)
+	get := `{"id":42,"dashcards":[{"id":10,"card_id":100,"row":0,"col":0,"size_x":4,"size_y":4}],"tabs":[]}`
+	srv, calls, _ := newScriptedDashboardServer(t, []string{get}, func([]byte) string {
+		return `<!DOCTYPE html><html><body>Sign in</body></html>`
+	})
+
+	origURL, origKey := urlFlag, apiKeyFlag
+	urlFlag, apiKeyFlag = srv.URL, "test-key"
+	defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
+
+	yesFlag = true
+	addCardSizeXFlag, addCardSizeYFlag = 4, 4
+	stop := captureStdout(t)
+
+	err := dashboardsAddCardCmd.RunE(dashboardsAddCardCmd, []string{"42", "102"})
+	if err == nil {
+		t.Fatal("expected an error when the PUT response is not JSON")
+	}
+	if env := buildErrorEnvelope(err); env.Kind != kindUnexpectedResponse || !strings.Contains(env.Hint, "dashboards cards 42") {
+		t.Errorf("expected an unexpected_response envelope with a check-before-re-running hint, got %+v", env)
+	}
+	if got := strings.Join(*calls, ", "); got != "GET /api/dashboard/42, PUT /api/dashboard/42" {
+		t.Errorf("expected one GET and one PUT, got: %s", got)
+	}
+	if out := stop(); strings.TrimSpace(out) != "" {
+		t.Errorf("a failed add-card must not print a result, got: %q", out)
+	}
+}
