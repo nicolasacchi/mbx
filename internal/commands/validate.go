@@ -6,8 +6,9 @@ import (
 	"github.com/nicolasacchi/mbx/internal/aliases"
 )
 
-// validationError is a typed error for a malformed positional/query id
-// argument (W14, SEC-002). Kind()/ExitCode() satisfy main.go's
+// validationError is a typed error for input mbx rejects before sending any
+// request: a malformed positional id (W14, SEC-002), a missing or malformed
+// flag value. Kind()/ExitCode() satisfy main.go's
 // errors.As(interface{ ExitCode() int }) probe the same way client.APIError
 // and config.NoCredentialsError do, mapping to the fleet validation exit
 // code (3) instead of the generic 1 an untyped fmt.Errorf gets.
@@ -18,6 +19,12 @@ type validationError struct {
 func (e *validationError) Error() string { return e.msg }
 func (e *validationError) Kind() string  { return "validation" }
 func (e *validationError) ExitCode() int { return 3 }
+
+// validationErrorf builds a *validationError the way fmt.Errorf builds an
+// untyped one.
+func validationErrorf(format string, a ...any) error {
+	return &validationError{msg: fmt.Sprintf(format, a...)}
+}
 
 // validateID rejects anything that isn't a bare non-negative integer before
 // it's spliced into a URL path or query parameter. Applied at every read

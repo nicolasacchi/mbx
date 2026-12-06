@@ -35,7 +35,7 @@ for the lint side.`,
 			return runSchemaGotchas(cmd, args)
 		}
 		if len(args) != 1 {
-			return fmt.Errorf("table argument required (or pass --gotchas to print the curated gotcha table)")
+			return validationErrorf("table argument required (or pass --gotchas to print the curated gotcha table)")
 		}
 		c, creds, err := getClient()
 		if err != nil {
@@ -59,20 +59,14 @@ for the lint side.`,
 		if err != nil {
 			return err
 		}
-		body := map[string]any{
-			"database": db,
-			"type":     "native",
-			"native": map[string]any{
-				"query": fmt.Sprintf(
-					`SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT
-					 FROM INFORMATION_SCHEMA.COLUMNS
-					 WHERE TABLE_NAME = '%s'
-					 ORDER BY ORDINAL_POSITION`,
-					sanitized,
-				),
-			},
-		}
-		resp, err := c.PostQuery(ctxBg(), "/api/dataset", body)
+		sql := fmt.Sprintf(
+			`SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT
+			 FROM INFORMATION_SCHEMA.COLUMNS
+			 WHERE TABLE_NAME = '%s'
+			 ORDER BY ORDINAL_POSITION`,
+			sanitized,
+		)
+		resp, err := runDataset(ctxBg(), c, db, sql, 0)
 		if err != nil {
 			return err
 		}
@@ -126,7 +120,7 @@ var tableNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // allowlist regex, reject not strip; see tableNameRe's doc comment).
 func sanitizeTableName(s string) (string, error) {
 	if !tableNameRe.MatchString(s) {
-		return "", fmt.Errorf("invalid table name %q: must match %s", s, tableNameRe.String())
+		return "", validationErrorf("invalid table name %q: must match %s", s, tableNameRe.String())
 	}
 	return s, nil
 }

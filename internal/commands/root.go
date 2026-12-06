@@ -44,49 +44,19 @@ var rootCmd = &cobra.Command{
 	Long:          "Agentic-first CLI for Metabase. JSON output, gjson --jq filters, opinionated --database 2 default for ordini queries, dynamic card aliases.",
 	SilenceUsage:  true,
 	SilenceErrors: true,
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		// Skip prewarm for commands that don't need network at all.
-		switch cmd.Name() {
-		case "config", "show", "path", "completion", "help", "list":
-			// Note: "list" inside config is intentional — the only "list"
-			// subcommand that DOES need network is e.g. databases list, but
-			// those have a different parent. Cobra's Name() returns the
-			// leaf — we want to skip when leaf is one of the offline ones.
-		}
-		// Use the full command path for finer control.
-		path := cmd.CommandPath()
-		for _, skip := range []string{"mbx config show", "mbx config path", "mbx config add", "mbx help", "mbx completion", "mbx aliases list"} {
-			if path == skip {
-				return
-			}
-		}
-		// Async best-effort prewarm. Don't block the actual command.
-		if disablePrewarm {
-			return
-		}
-		go func() {
-			c, _, err := getClient()
-			if err != nil {
-				return
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			c.Prewarm(ctx)
-		}()
-	},
 }
-
-// disablePrewarm is a test hook: the prewarm goroutine reads flag globals
-// that tests re-parse between Execute() calls.
-var disablePrewarm bool
 
 func SetVersion(v string) { rootCmd.Version = v }
 
+// Execute runs the command tree. It is the one place the structured error
+// envelope is emitted: every failure prints a single {"error":{...}} JSON
+// line to stderr here, before main prints the human "error: ..." line.
 func Execute() error {
 	err := rootCmd.Execute()
-	if errors.Is(err, client.ErrDryRun) {
-		return nil // --dry-run suppressed a write; the preview was printed
+	if err == nil || errors.Is(err, client.ErrDryRun) {
+		return nil // ErrDryRun: --dry-run suppressed a write; the preview was printed
 	}
+	writeErrorEnvelope(rootCmd.ErrOrStderr(), err)
 	return err
 }
 

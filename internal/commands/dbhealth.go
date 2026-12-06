@@ -7,6 +7,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -26,30 +27,12 @@ const dbHealthProbeTimeout = 3 * time.Second
 func probeDBHealth(c *client.Client, dbID int) error {
 	ctx, cancel := context.WithTimeout(context.Background(), dbHealthProbeTimeout)
 	defer cancel()
-	body := map[string]any{
-		"database": dbID,
-		"type":     "native",
-		"native":   map[string]any{"query": "SELECT 1"},
-	}
-	resp, err := c.PostQuery(ctx, "/api/dataset", body)
-	if err != nil {
-		return err
-	}
-	return datasetBodyError(resp)
-}
-
-// datasetBodyError reports a failure carried inside an HTTP-2xx /api/dataset
-// response. Metabase answers a query whose database connection cannot be
-// opened with 202 and {"status":"failed","error":"Failed to create
-// connection"...}; ignoring the body made dead databases look healthy.
-func datasetBodyError(resp []byte) error {
-	if msg := gjson.GetBytes(resp, "error").String(); msg != "" {
-		return fmt.Errorf("%s", msg)
-	}
-	if gjson.GetBytes(resp, "status").String() == "failed" {
-		return fmt.Errorf("query status failed")
-	}
-	return nil
+	// runDataset also reports a failure carried inside a 2xx body: Metabase
+	// answers a query whose database connection cannot be opened with 202
+	// and {"status":"failed","error":"Failed to create connection"...};
+	// ignoring the body made dead databases look healthy.
+	_, err := runDataset(ctx, c, dbID, "SELECT 1", 0)
+	return err
 }
 
 // dbHealthResult is one line of `overview`'s per-database health section.
@@ -72,6 +55,10 @@ func probeOneDB(c *client.Client, d dbEntry) dbHealthResult {
 	if err := probeDBHealth(c, d.ID); err != nil {
 		res.Kind = "database_unreachable"
 		res.Error = err.Error()
+		var qe *queryError
+		if errors.As(err, &qe) {
+			res.Error = qe.Message
+		}
 		return res
 	}
 	res.OK = true
@@ -79,7 +66,8 @@ func probeOneDB(c *client.Client, d dbEntry) dbHealthResult {
 }
 
 // unreachableDBHintForCard is `cards execute`'s failure-only follow-up: when
-// a card's query fails, fetch its AUTHORITATIVE database_id (fresh — the id
+// a card's query fails (an HTTP error or a failure in a 202 body), fetch its
+// AUTHORITATIVE database_id (fresh — the id
 // resolveCardID returns from the alias cache can be 0 or stale) and probe
 // that database. If the database itself is unreachable, return a hint
 // distinguishing "the SQL/card is broken" from "the whole database is

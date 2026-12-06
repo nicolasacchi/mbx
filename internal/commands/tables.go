@@ -63,12 +63,13 @@ var tablesGetCmd = &cobra.Command{
 		q := url.Values{}
 		q.Set("include_editable_data_model", "true")
 		resp, err := c.Get(ctxBg(), fmt.Sprintf("/api/table/%d/query_metadata", id), q)
-		if err != nil {
-			// Fall back to plain /api/table/:id
+		if isNotFound(err) {
+			// Only a 404 falls back to plain /api/table/:id; an auth or
+			// network failure would fail there too and is returned as is.
 			resp, err = c.Get(ctxBg(), fmt.Sprintf("/api/table/%d", id), nil)
-			if err != nil {
-				return err
-			}
+		}
+		if err != nil {
+			return err
 		}
 		return output.PrintData("tables.get", resp, jsonFlag, jqFlag)
 	},

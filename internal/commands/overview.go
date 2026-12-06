@@ -50,6 +50,11 @@ takes 5-30s when funnel/CR cards are involved.`,
 			defer mu.Unlock()
 			errs = append(errs, fmt.Sprintf("%s: %v", label, err))
 		}
+		// The two calls whose failure means the snapshot itself is not
+		// usable (bad key, host unreachable): returned after the JSON is
+		// printed so the exit code is non-zero. A single failing card or one
+		// unreachable database is reported in the JSON only.
+		var authErr, listErr error
 
 		// 1. Databases + per-DB health probes (W8). Probing needs the id
 		// list first, so this stays one dependent chain inside a single
@@ -59,6 +64,9 @@ takes 5-30s when funnel/CR cards are involved.`,
 			resp, err := c.Get(ctxBg(), "/api/database", nil)
 			if err != nil {
 				recordErr("databases", err)
+				mu.Lock()
+				listErr = err
+				mu.Unlock()
 				return nil
 			}
 			data := resp
@@ -110,6 +118,9 @@ takes 5-30s when funnel/CR cards are involved.`,
 			resp, err := c.Get(ctxBg(), "/api/user/current", nil)
 			if err != nil {
 				recordErr("auth", err)
+				mu.Lock()
+				authErr = err
+				mu.Unlock()
 				return nil
 			}
 			user := map[string]any{
@@ -148,7 +159,10 @@ takes 5-30s when funnel/CR cards are involved.`,
 						"average_query_ms": gjson.GetBytes(resp, "average_query_time").Float(),
 					}
 					if overviewDeepFlag {
-						qResp, qErr := c.PostQuery(ctxBg(), fmt.Sprintf("/api/card/%d/query", a.CardID), map[string]any{})
+						// runCardQuery also catches a failure in a 202 body,
+						// so a failed execute shows as execute_error rather
+						// than execute_row_count: 0.
+						qResp, qErr := runCardQuery(ctxBg(), c, a.CardID, map[string]any{})
 						if qErr != nil {
 							summary["execute_error"] = qErr.Error()
 						} else {
@@ -177,7 +191,16 @@ takes 5-30s when funnel/CR cards are involved.`,
 		if err != nil {
 			return err
 		}
-		return output.PrintData("overview", marshaled, jsonFlag, jqFlag)
+		if err := output.PrintData("overview", marshaled, jsonFlag, jqFlag); err != nil {
+			return err
+		}
+		if authErr != nil {
+			return fmt.Errorf("overview: auth check failed: %w", authErr)
+		}
+		if listErr != nil {
+			return fmt.Errorf("overview: database listing failed: %w", listErr)
+		}
+		return nil
 	},
 }
 

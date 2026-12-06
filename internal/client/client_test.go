@@ -189,7 +189,7 @@ func TestClient_Get_ConnectionRefusedClassifiesAsNetwork(t *testing.T) {
 // PostStream path (no retry loop — see the doc comment on PostStream)
 // separately from do(): its transport-error branch must also wrap into a
 // typed, classified *APIError (carried finding B's prerequisite — the CSV
-// export path needs a typed error to route through emitErrorEnvelope).
+// export path needs a typed error for the error envelope).
 func TestClient_PostStream_ConnectionRefusedClassifiesAsNetwork(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	deadURL := srv.URL

@@ -73,12 +73,7 @@ Useful for /daily-changelog: "what queries ran today, by whom".`,
 			ORDER BY qe.started_at DESC
 			LIMIT %d`, strings.Join(where, " AND "), limit)
 
-		body := map[string]any{
-			"database": auditDB,
-			"type":     "native",
-			"native":   map[string]any{"query": sql},
-		}
-		resp, err := c.PostQuery(ctxBg(), "/api/dataset", body)
+		resp, err := runDataset(ctxBg(), c, auditDB, sql, 0)
 		if err != nil {
 			return err
 		}
@@ -101,7 +96,7 @@ var intervalRe = regexp.MustCompile(`^[0-9a-zA-Z ]+$`)
 // the one the caller typed; rejecting it surfaces the mistake instead.
 func sanitizeInterval(s string) (string, error) {
 	if !intervalRe.MatchString(s) {
-		return "", fmt.Errorf("invalid --since %q: must match %s (digits, letters, spaces only)", s, intervalRe.String())
+		return "", validationErrorf("invalid --since %q: must match %s (digits, letters, spaces only)", s, intervalRe.String())
 	}
 	return s, nil
 }

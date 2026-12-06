@@ -122,12 +122,6 @@ func (c *Client) HasWriteKey() bool { return c.writeAPIKey != "" }
 // SetTiming enables per-call wall-time logging to stderr.
 func (c *Client) SetTiming(on bool) { c.timing = on }
 
-// Prewarm fires a best-effort GET /api/health to warm the TLS connection
-// pool. Used by PersistentPreRun. Errors are swallowed.
-func (c *Client) Prewarm(ctx context.Context) {
-	_, _ = c.Get(ctx, "/api/health", nil)
-}
-
 // Get performs a GET request.
 func (c *Client) Get(ctx context.Context, path string, params url.Values) ([]byte, error) {
 	return c.do(ctx, http.MethodGet, path, params, nil, false, false)
