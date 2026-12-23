@@ -14,7 +14,7 @@ func TestHelp_GlobalFlags(t *testing.T) {
 	}
 	want := `  --compact, --database <id, name or alias; default: default_db in config.toml or MBX_DEFAULT_DB>,
   --dry-run, --jq <gjson, not jq>, --json, --project <name in config.toml>,
-  --timeout <e.g. 2m> (60s), --timing, -v/--verbose, --yes (=--confirm);
+  --timeout <e.g. 2m; not retried> (60s), --timing, -v/--verbose, --yes (=--confirm);
   credentials (--api-key, --url) and details: mbx --help
 `
 	if got != want {

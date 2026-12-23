@@ -110,7 +110,7 @@ func init() {
 		"database": "<id, name or alias; default: default_db in config.toml or MBX_DEFAULT_DB>",
 		"jq":       "<gjson, not jq>",
 		"project":  "<name in config.toml>",
-		"timeout":  "<e.g. 2m>",
+		"timeout":  "<e.g. 2m; not retried>",
 	}, "api-key", "url")
 
 	rootCmd.AddCommand(
