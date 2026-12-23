@@ -1,0 +1,26 @@
+# golangci-lint v2, the same for `make lint` and CI.
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose # unclosed HTTP response bodies
+    - misspell
+    - unconvert
+    - unparam
+  exclusions:
+    rules:
+      # Tests favor brevity; don't fail them on unchecked errors / response bodies.
+      - path: _test\.go
+        linters:
+          - errcheck
+          - bodyclose
+          - unparam
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
