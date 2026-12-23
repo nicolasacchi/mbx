@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/nicolasacchi/clicore/cobrahelp"
 	"github.com/nicolasacchi/clicore/confirm"
 	"github.com/nicolasacchi/mbx/internal/aliases"
 	"github.com/nicolasacchi/mbx/internal/client"
@@ -104,6 +105,13 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&databaseFlag, "database", "", "Metabase database: <numeric id>, <live name> or <alias> from [databases.<alias>] in config.toml (default: default_db in config.toml, or MBX_DEFAULT_DB). Names and aliases resolve live against GET /api/database.")
 	rootCmd.PersistentFlags().BoolVar(&compactFlag, "compact", false, "Force compact JSON output (auto when CLAUDECODE=1)")
 	rootCmd.PersistentFlags().BoolVar(&timingFlag, "timing", false, "Log HTTP wall + server timing to stderr")
+
+	cobrahelp.Compact(rootCmd, map[string]string{
+		"database": "<id, name or alias; default: default_db in config.toml or MBX_DEFAULT_DB>",
+		"jq":       "<gjson, not jq>",
+		"project":  "<name in config.toml>",
+		"timeout":  "<e.g. 2m; not retried>",
+	}, "api-key", "url")
 
 	rootCmd.AddCommand(
 		configCmd,

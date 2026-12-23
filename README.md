@@ -28,7 +28,7 @@ mbx search "orders" --models card
 mbx cards execute 101
 ```
 
-`mbx <command> --help` describes each command and its flags.
+`mbx <command> --help` describes each command and its flags. The global flags are only named there: `mbx --help` describes them.
 
 ## Commands
 
