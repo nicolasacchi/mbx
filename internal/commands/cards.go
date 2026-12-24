@@ -46,7 +46,7 @@ var cardsListCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		return output.PrintData("cards.list", resp, jsonFlag, jqFlag)
+		return printList(cmd, "cards.list", resp)
 	},
 }
 
@@ -352,6 +352,7 @@ func init() {
 	cardsCreateCmd.Flags().StringVar(&cardsCreateDescription, "description", "", "Optional description")
 	cardsCreateCmd.Flags().StringVar(&cardsCreateAlias, "alias", "", "Optional local alias to register for the new card")
 
+	addListFlags(cardsListCmd)
 	cardsCmd.AddCommand(cardsListCmd, cardsGetCmd, cardsExecuteCmd, cardsExportCmd, cardsDashboardsCmd, cardsRevisionsCmd, cardsCreateCmd, cardsMetadataCmd)
 }
 

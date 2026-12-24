@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
 	cliconfig "github.com/nicolasacchi/clicore/config"
@@ -172,7 +173,18 @@ var ErrNoCredentials error = &NoCredentialsError{}
 func LoadCredentials(urlFlag, apiKeyFlag, projectFlag string) (*Credentials, error) {
 	creds := &Credentials{}
 
-	cfg, _ := Load()
+	// A file that is there but cannot be read is an error, and so is a --project
+	// that is not in it: falling back to the environment would use the
+	// credentials of another account without a word.
+	cfg, err := Load()
+	if err != nil {
+		if _, pathErr := Path(); pathErr == nil && !errors.Is(err, syscall.ENOTDIR) {
+			return nil, err
+		}
+	}
+	if cfg == nil && projectFlag != "" {
+		return nil, fmt.Errorf("project %q not found: there is no config file", projectFlag)
+	}
 
 	var proj *Project
 	if cfg != nil {
@@ -229,7 +241,7 @@ func Load() (*Config, error) {
 	}
 	var cfg Config
 	if err := toml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse %s: %w", path, cliconfig.SafeParseError(err))
 	}
 	if cfg.Projects == nil {
 		cfg.Projects = map[string]Project{}
@@ -285,7 +297,7 @@ func LoadPrivate(name string, v any) (path string, found bool, err error) {
 	}
 	md, err := toml.Decode(string(data), v)
 	if err != nil {
-		return path, true, fmt.Errorf("parse %s: %w", path, err)
+		return path, true, fmt.Errorf("parse %s: %w", path, cliconfig.SafeParseError(err))
 	}
 	if extra := md.Undecoded(); len(extra) > 0 {
 		return path, true, fmt.Errorf("parse %s: unknown key %q", path, extra[0].String())

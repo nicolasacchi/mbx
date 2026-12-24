@@ -59,7 +59,7 @@ func Load() (*Store, error) {
 	}
 	var s Store
 	if err := toml.Unmarshal(data, &s); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse %s: %w", path, cliconfig.SafeParseError(err))
 	}
 	if s.Aliases == nil {
 		s.Aliases = map[string]Alias{}

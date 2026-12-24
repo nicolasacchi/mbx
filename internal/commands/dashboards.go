@@ -38,9 +38,9 @@ var dashboardsListCmd = &cobra.Command{
 		}
 		// Some Metabase versions wrap in {"data":[...]} — unwrap if so.
 		if data := gjson.GetBytes(resp, "data"); data.IsArray() {
-			return output.PrintData("dashboards.list", []byte(data.Raw), jsonFlag, jqFlag)
+			return printList(cmd, "dashboards.list", []byte(data.Raw))
 		}
-		return output.PrintData("dashboards.list", resp, jsonFlag, jqFlag)
+		return printList(cmd, "dashboards.list", resp)
 	},
 }
 
@@ -514,6 +514,7 @@ func init() {
 	dashboardsAddCardCmd.Flags().IntVar(&addCardSizeYFlag, "size-y", 4, "Card height in grid units")
 	dashboardsAddCardCmd.Flags().IntVar(&addCardTabFlag, "tab", 0, "Target tab id (default: first tab, if the dashboard has tabs)")
 
+	addListFlags(dashboardsListCmd)
 	dashboardsCmd.AddCommand(
 		dashboardsListCmd, dashboardsGetCmd, dashboardsCardsCmd,
 		dashboardsRelatedCmd, dashboardsRevisionsCmd, dashboardsCreateCmd,

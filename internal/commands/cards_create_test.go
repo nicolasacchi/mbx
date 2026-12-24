@@ -182,18 +182,13 @@ func TestCardsCreate_AliasSaveFailurePrintsCardThenErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Point XDG_CONFIG_HOME at a plain FILE, not a directory — aliases.Load
-	// (called before Save) then fails deterministically: os.ReadFile on a
-	// path through a non-directory component errors with something other
-	// than os.ErrNotExist, so Load can't fall back to its "missing file ->
-	// empty store" path. Whether it's Load or Save that fails is incidental
-	// to this test; either way cards.go's alias-registration wrapper
-	// returns a non-nil error, which is what's under test.
-	notADir := filepath.Join(t.TempDir(), "not-a-dir")
-	if err := os.WriteFile(notADir, []byte("x"), 0o644); err != nil {
+	// aliases.toml is a directory, so it can be neither read nor replaced.
+	// Only the alias part fails: config.toml is simply missing.
+	configHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(configHome, "mbx", "aliases.toml"), 0o700); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
-	t.Setenv("XDG_CONFIG_HOME", notADir)
+	t.Setenv("XDG_CONFIG_HOME", configHome)
 
 	origURL, origKey := urlFlag, apiKeyFlag
 	urlFlag, apiKeyFlag = srv.URL, "test-key"

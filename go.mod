@@ -11,7 +11,7 @@ retract (
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/jedib0t/go-pretty/v6 v6.9.6
-	github.com/nicolasacchi/clicore v0.1.11
+	github.com/nicolasacchi/clicore v0.1.12
 	github.com/spf13/cobra v1.10.2
 	github.com/tidwall/gjson v1.22.1
 	golang.org/x/sync v0.25.0

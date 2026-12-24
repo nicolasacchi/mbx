@@ -84,7 +84,7 @@ var disablePrewarm bool
 func SetVersion(v string) { rootCmd.Version = v }
 
 func Execute() error {
-	err := rootCmd.Execute()
+	err := cobrahelp.Execute(rootCmd)
 	if errors.Is(err, client.ErrDryRun) {
 		return nil // --dry-run suppressed a write; the preview was printed
 	}
