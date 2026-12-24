@@ -41,7 +41,7 @@ var tablesListCmd = &cobra.Command{
 		if !all {
 			resp = filterTablesByDB(resp, id)
 		}
-		return output.PrintData("tables.list", resp, jsonFlag, jqFlag)
+		return printList(cmd, "tables.list", resp)
 	},
 }
 
@@ -74,6 +74,7 @@ var tablesGetCmd = &cobra.Command{
 }
 
 func init() {
+	addListFlags(tablesListCmd)
 	tablesCmd.AddCommand(tablesListCmd, tablesGetCmd)
 }
 

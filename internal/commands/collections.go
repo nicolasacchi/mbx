@@ -28,9 +28,9 @@ var collectionsListCmd = &cobra.Command{
 			return err
 		}
 		if data := gjson.GetBytes(resp, "data"); data.IsArray() {
-			return output.PrintData("collections.list", []byte(data.Raw), jsonFlag, jqFlag)
+			return printList(cmd, "collections.list", []byte(data.Raw))
 		}
-		return output.PrintData("collections.list", resp, jsonFlag, jqFlag)
+		return printList(cmd, "collections.list", resp)
 	},
 }
 
@@ -56,5 +56,6 @@ var collectionsItemsCmd = &cobra.Command{
 }
 
 func init() {
+	addListFlags(collectionsListCmd)
 	collectionsCmd.AddCommand(collectionsListCmd, collectionsItemsCmd)
 }

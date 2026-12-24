@@ -87,6 +87,8 @@ engine = "mysql"               # optional, settles two databases with one name
 
 To get more rows use `--csv`, or `cards export`: the limit of the export is about a million rows. `--csv --rows N` stops after N records and says so on stderr only, because a CSV has no place for a mark.
 
+**Lists.** `cards list`, `tables list`, `dashboards list` and `collections list` print a few fields of each row (id, name, collection or schema, database, dates) and name the others on stderr. `--full` prints every field of every row. `--rows N` limits them as above, with 100 as the default under an agent. `--jq` filters every field of every row, so `--jq '#'` counts all rows and `--jq '#.collection.slug'` works without `--full`; whole rows in its result (`#(archived==true)#`) are printed short, and the limit applies to the result. A cut list says so on stderr only, because it is a bare array.
+
 ## Errors
 
 The first line on stderr that starts with `{"error":` is one JSON object for programs; a readable line follows.

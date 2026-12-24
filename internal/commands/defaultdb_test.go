@@ -86,7 +86,7 @@ func TestDefaultDatabase_Sources(t *testing.T) {
 		{"the project's wins", strings.Replace(project, "%", "default_db = 7\n", 1), "", 21, ""},
 		{"the environment's wins over both", strings.Replace(project, "%", "default_db = 7\n", 1), "shop", 11, ""},
 		{"a file that cannot be read", "default_db = \n", "", 0, "config.toml"},
-		{"a value of another type", "default_db = [7]\n", "", 0, "default_db"},
+		{"a value of another type", "default_db = [7]\n", "", 0, "config.toml: TOML error on line 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeTestConfig(t, tc.config)

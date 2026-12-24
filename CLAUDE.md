@@ -23,6 +23,7 @@ This repository is public. No real table, column, card, database, host or projec
 | `internal/client` | HTTP: retries, dry run, error types and kinds |
 | `internal/commands` | one file per command group |
 | `internal/commands/rows.go` | row limits and the marks of a cut answer, for every command that returns rows |
+| `internal/commands/listrows.go` | short rows and the row limit of the `list` commands |
 | `internal/commands/missingname.go`, `sqlscope.go` | hint for an unknown column or table |
 | `internal/commands/dbalias.go`, `root.go` | which database a command uses |
 | `internal/config`, `internal/aliases` | files in the config directory |
