@@ -210,6 +210,44 @@ func TestDashboardsAddCard_AutoPlacement(t *testing.T) {
 	}
 }
 
+// Without --row, only the cards of the target tab count.
+func TestDashboardsAddCard_AutoPlacementPerTab(t *testing.T) {
+	const dashcards = `[
+		{"id":10,"card_id":100,"row":0,"size_y":3,"dashboard_tab_id":1},
+		{"id":11,"card_id":101,"row":40,"size_y":6,"dashboard_tab_id":2}]`
+	const tabs = `[{"id":1,"name":"One"},{"id":2,"name":"Two"},{"id":3,"name":"Empty"}]`
+	for _, tt := range []struct {
+		tab     string // "" = --tab not given
+		wantTab int64
+		wantRow int64
+	}{{"", 1, 3}, {"1", 1, 3}, {"2", 2, 46}, {"3", 3, 0}} {
+		t.Run("tab "+tt.tab, func(t *testing.T) {
+			resetAddCardFlags(t)
+			srv, _, putBody := newDashboardServer(t, dashcards, tabs)
+			origURL, origKey := urlFlag, apiKeyFlag
+			urlFlag, apiKeyFlag = srv.URL, "test-key"
+			defer func() { urlFlag, apiKeyFlag = origURL, origKey }()
+			yesFlag = true
+			if tt.tab != "" {
+				if err := dashboardsAddCardCmd.Flags().Set("tab", tt.tab); err != nil {
+					t.Fatal(err)
+				}
+			}
+			captureStdout(t)
+			if err := dashboardsAddCardCmd.RunE(dashboardsAddCardCmd, []string{"42", "102"}); err != nil {
+				t.Fatal(err)
+			}
+			card := gjson.GetBytes(*putBody, `dashcards.#(id=-1)`)
+			if tab, row := card.Get("dashboard_tab_id").Int(), card.Get("row").Int(); tab != tt.wantTab || row != tt.wantRow {
+				t.Errorf("tab %d, row %d; want tab %d, row %d", tab, row, tt.wantTab, tt.wantRow)
+			}
+			if n := gjson.GetBytes(*putBody, "dashcards.#").Int(); n != 3 {
+				t.Errorf("%d dashcards sent, want 3", n)
+			}
+		})
+	}
+}
+
 // TestDashboardsAddCard_ExplicitRowOverridesAutoPlacement pins that --row
 // bypasses auto-placement entirely.
 func TestDashboardsAddCard_ExplicitRowOverridesAutoPlacement(t *testing.T) {

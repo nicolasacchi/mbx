@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -126,7 +127,10 @@ var dashboardsRevisionsCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		resp, err := c.Get(ctxBg(), fmt.Sprintf("/api/dashboard/%d/revisions", id), nil)
+		q := url.Values{}
+		q.Set("entity", "dashboard")
+		q.Set("id", strconv.Itoa(id))
+		resp, err := c.Get(ctxBg(), "/api/revision", q)
 		if err != nil {
 			return err
 		}
@@ -206,7 +210,7 @@ one new entry.
 local alias (see 'mbx aliases list').
 
 Without --row, the new card is placed below every existing card on its tab
-(row = max(existing row + size_y), 0 for an empty dashboard). --dry-run
+(row = max(existing row + size_y), 0 for an empty tab). --dry-run
 performs the GET (needed to compute the accurate preview) but skips the PUT.
 
 The read-modify-write is NOT atomic: a concurrent add-card run, or a human
@@ -283,15 +287,9 @@ set, otherwise falls back to METABASE_API_KEY.`,
 			}
 		}
 
-		row := addCardRowFlag
-		if !cmd.Flags().Changed("row") {
-			row = autoPlacementRow(existing)
-		}
-
 		newDashcard := map[string]any{
 			"id":                 -1,
 			"card_id":            cardID,
-			"row":                row,
 			"col":                addCardColFlag,
 			"size_x":             addCardSizeXFlag,
 			"size_y":             addCardSizeYFlag,
@@ -316,6 +314,13 @@ set, otherwise falls back to METABASE_API_KEY.`,
 		case cmd.Flags().Changed("tab"):
 			return fmt.Errorf("--tab %d given but dashboard %d has no tabs", addCardTabFlag, dashID)
 		}
+
+		row := addCardRowFlag
+		if !cmd.Flags().Changed("row") {
+			tabID, _ := newDashcard["dashboard_tab_id"].(int64)
+			row = autoPlacementRow(existing, tabID)
+		}
+		newDashcard["row"] = row
 
 		newDashcardJSON, err := json.Marshal(newDashcard)
 		if err != nil {
@@ -373,12 +378,15 @@ set, otherwise falls back to METABASE_API_KEY.`,
 }
 
 // autoPlacementRow computes the default row for a new dashcard when --row
-// isn't given: the first free row below every existing dashcard on the
-// (implicitly first) tab, i.e. max(row + size_y) over existing dashcards.
-// 0 for an empty dashboard.
-func autoPlacementRow(existing []gjson.Result) int {
+// isn't given: the first free row below every existing dashcard on the tab
+// tabID, i.e. max(row + size_y) over them, 0 when there is none. tabID is 0
+// for a dashboard without tabs: its dashcards have no dashboard_tab_id.
+func autoPlacementRow(existing []gjson.Result, tabID int64) int {
 	max := 0
 	for _, dc := range existing {
+		if dc.Get("dashboard_tab_id").Int() != tabID {
+			continue
+		}
 		if bottom := int(dc.Get("row").Int()) + int(dc.Get("size_y").Int()); bottom > max {
 			max = bottom
 		}
@@ -508,7 +516,7 @@ func init() {
 	dashboardsCreateCmd.Flags().StringVar(&dashboardCreateDescription, "description", "", "Optional description")
 	dashboardsCreateCmd.Flags().IntVar(&dashboardCreateCollection, "collection-id", 0, "Optional parent collection ID")
 
-	dashboardsAddCardCmd.Flags().IntVar(&addCardRowFlag, "row", 0, "Row position (default: auto-placed below existing cards)")
+	dashboardsAddCardCmd.Flags().IntVar(&addCardRowFlag, "row", 0, "Row position (default: below the existing cards of the tab)")
 	dashboardsAddCardCmd.Flags().IntVar(&addCardColFlag, "col", 0, "Column position")
 	dashboardsAddCardCmd.Flags().IntVar(&addCardSizeXFlag, "size-x", 4, "Card width in grid units")
 	dashboardsAddCardCmd.Flags().IntVar(&addCardSizeYFlag, "size-y", 4, "Card height in grid units")
