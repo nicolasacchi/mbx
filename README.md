@@ -41,7 +41,7 @@ mbx cards execute 101
 | `tables` | `list` (of one database; `--database 0` for all), `get` |
 | `cards` | `list`, `get`, `metadata`, `execute`, `export`, `revisions`, `dashboards`, `create` |
 | `dashboards` | `list`, `get`, `cards`, `related`, `revisions`, `subscriptions`, `create`, `add-card` |
-| `collections` | `list`, `items` |
+| `collections` | `list`, `items` (an id, or `root` for the top level) |
 | `search` | cards, dashboards, collections, models |
 | `users` | `list` |
 | `activity` | `recent`: the last query executions, see [Activity](#activity) |

@@ -1,7 +1,7 @@
 package commands
 
 import (
-	"fmt"
+	"strconv"
 
 	"github.com/spf13/cobra"
 	"github.com/tidwall/gjson"
@@ -35,19 +35,23 @@ var collectionsListCmd = &cobra.Command{
 }
 
 var collectionsItemsCmd = &cobra.Command{
-	Use:   "items <id>",
-	Short: "List items in a collection",
+	Use:   "items <id|root>",
+	Short: "List items in a collection (root: the top level)",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		id, err := validateID(args[0])
-		if err != nil {
-			return err
+		segment := args[0]
+		if segment != "root" { // the id that collections list gives to the top level
+			id, err := validateID(segment)
+			if err != nil {
+				return err
+			}
+			segment = strconv.Itoa(id)
 		}
 		c, _, err := getClient()
 		if err != nil {
 			return err
 		}
-		resp, err := c.Get(ctxBg(), fmt.Sprintf("/api/collection/%d/items", id), nil)
+		resp, err := c.Get(ctxBg(), "/api/collection/"+segment+"/items", nil)
 		if err != nil {
 			return err
 		}
